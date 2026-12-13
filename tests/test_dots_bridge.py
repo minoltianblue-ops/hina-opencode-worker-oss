@@ -12,6 +12,7 @@ import tempfile
 import threading
 import unittest
 import uuid
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -110,8 +111,12 @@ class BridgeTests(unittest.TestCase):
 
     def cli(self, *args, expected=0):
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = bridge.main(["--url", self.url, "--token-file", str(self.token), *args])
+        with warnings.catch_warnings():
+            # Warnings from unrelated earlier tests must not leak into the
+            # captured stderr JSON envelope.
+            warnings.simplefilter("ignore", ResourceWarning)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = bridge.main(["--url", self.url, "--token-file", str(self.token), *args])
         for value in (DOTS, PRIMARY):
             self.assertNotIn(value, out.getvalue() + err.getvalue())
         self.assertEqual(code, expected, err.getvalue())

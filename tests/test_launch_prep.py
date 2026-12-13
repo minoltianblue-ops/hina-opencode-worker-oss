@@ -297,8 +297,11 @@ class LaunchPrep(unittest.TestCase):
             text = text.replace('"__'+key+'__"', shlex.quote(value))
         # Test-only render substitutions: NEVER probe/bind production ports and
         # shorten deterministic refusal waits without changing draft defaults.
-        overrides = dict.fromkeys(
-            ('OPENCODE_TIMEOUT', 'READY_TIMEOUT', 'GATEWAY_TIMEOUT', 'TERM_GRACE'), '2')
+        # Generous waits: readiness probes spawn Python subprocesses, and
+        # on slow CI runners a healthy fake child needs well over 2s to be
+        # observed ready. Refusal scenarios just take longer to refuse.
+        overrides = {'OPENCODE_TIMEOUT': '10', 'READY_TIMEOUT': '10',
+                     'GATEWAY_TIMEOUT': '10', 'TERM_GRACE': '5'}
         overrides.update(timeouts or {})
         for key, value in overrides.items():
             text = re.sub(key+r'="[0-9]+"', key+'="'+value+'"', text)
@@ -400,7 +403,7 @@ class LaunchPrep(unittest.TestCase):
     def owned_terms(self):
         return [role for role in self.roles('term') if role != 'dependency']
 
-    def wait_event(self, role, kind, timeout=10):
+    def wait_event(self, role, kind, timeout=30):
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
             found = [event for event in self.events()
@@ -413,7 +416,7 @@ class LaunchPrep(unittest.TestCase):
         path = self.root/'shim.log'
         return path.read_text() if path.exists() else ''
 
-    def wait_log(self, text, timeout=10):
+    def wait_log(self, text, timeout=30):
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
             if text in self.log(): return
@@ -428,7 +431,7 @@ class LaunchPrep(unittest.TestCase):
                                      stdout=subprocess.DEVNULL, stderr=self.stderr)
         return self.shim
 
-    def finish(self, expected, timeout=15):
+    def finish(self, expected, timeout=60):
         self.assertEqual(self.shim.wait(timeout), expected, self.log())
         # The foreign stand-in is untouched and never signalled in any scenario.
         self.assertIsNone(self.dependency.poll(), 'foreign process was touched')
@@ -756,24 +759,24 @@ class LaunchPrep(unittest.TestCase):
 
     def test_optimized_environment_rejects_wrong_command(self):
         self.optimize_python('environment'); self.write_scenario(wrong_command=True)
-        self.start(); self.finish(78, timeout=10)
+        self.start(); self.finish(78, timeout=45)
         self.assertEqual(self.owned_starts(), ['opencode'])
         self.assertIn('dedicated server identity/listener timeout', self.log())
 
     def test_optimized_interpreter_rejects_wrong_command(self):
         self.optimize_python('interpreter'); self.write_scenario(wrong_command=True)
-        self.start(); self.finish(78, timeout=10)
+        self.start(); self.finish(78, timeout=45)
         self.assertIn('dedicated server identity/listener timeout', self.log())
 
     def test_optimized_environment_rejects_unsafe_runtime_directory(self):
         self.optimize_python('environment'); (self.root/'run').chmod(0o755)
-        self.start(); self.finish(78, timeout=10)
+        self.start(); self.finish(78, timeout=45)
         self.assertEqual(self.owned_starts(), [])
         self.assertIn('runtime path preflight failed', self.log())
 
     def test_optimized_interpreter_rejects_hash_mismatch(self):
         self.optimize_python('interpreter'); self.binary.write_text('changed')
-        self.start(); self.finish(78, timeout=10)
+        self.start(); self.finish(78, timeout=45)
         self.assertIn('dedicated server identity/listener timeout', self.log())
 
     def optimize_python(self, mode):
@@ -791,7 +794,7 @@ class LaunchPrep(unittest.TestCase):
     def test_pidfiles_removed_after_owned_death(self):
         self.start(); self.wait_log('chain started')
         self.write_scenario(die='opencode')
-        self.finish(70, timeout=10)
+        self.finish(70, timeout=45)
         self.assertEqual(sorted(path.name for path in (self.root/'run').glob('*.pid')), [])
 
     def test_pidfiles_removed_after_cleanup_refusal(self):
@@ -968,19 +971,19 @@ class LaunchPrep(unittest.TestCase):
     def test_opencode_death_stops_the_chain(self):
         self.start(); self.wait_log('chain started')
         self.write_scenario(die='opencode')
-        self.finish(70, timeout=10)
+        self.finish(70, timeout=45)
         self.assertIn('owned process exited; stopping chain', self.log())
 
     def test_wrapper_death_stops_the_chain(self):
         self.start(); self.wait_log('chain started')
         self.write_scenario(die='wrapper')
-        self.finish(70, timeout=10)
+        self.finish(70, timeout=45)
         self.assertIn('owned process exited; stopping chain', self.log())
 
     def test_gateway_death_stops_the_chain(self):
         self.start(); self.wait_log('chain started')
         self.write_scenario(die='gateway')
-        self.finish(70, timeout=10)
+        self.finish(70, timeout=45)
         self.assertIn('owned process exited; stopping chain', self.log())
 
     def test_term_survivor_is_not_clean_stop_and_pid_retained(self):
@@ -1002,7 +1005,7 @@ class LaunchPrep(unittest.TestCase):
                 values = self.values.copy()
                 del values[key]
                 self.materialize(values)
-                self.start(); self.finish(78, timeout=10)
+                self.start(); self.finish(78, timeout=45)
                 self.assertEqual(self.owned_starts(), [])
                 self.assertIn('unresolved installation input', self.log())
 

@@ -1223,6 +1223,10 @@ class HttpFramingTests(LoopbackCase):
         self.start()
         with mock.patch.object(gw, "_emit_log") as emit:
             self.request("GET", path="/healthz?token=abcdef")
+            # The handler logs after writing the body; wait for the call.
+            deadline = time.monotonic() + 5
+            while not emit.called and time.monotonic() < deadline:
+                time.sleep(0.01)
         emit.assert_called_once()
         line = emit.call_args[0][0]
         self.assertIn("/healthz", line)

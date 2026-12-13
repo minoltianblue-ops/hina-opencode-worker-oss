@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -136,8 +137,10 @@ class StageReleaseTestCase(unittest.TestCase):
     def run_cli(self, argv):
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = stage_release.main(list(argv))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = stage_release.main(list(argv))
         return code, stdout.getvalue(), stderr.getvalue()
 
     def stage_argv(self, repo, sha, releases, ref="HEAD", extra=None):
