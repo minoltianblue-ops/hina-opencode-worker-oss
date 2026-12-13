@@ -23,7 +23,23 @@ jobs:
       - name: Offline unit tests
         env:
           PYTHONPATH: src
-        run: python -m unittest discover -s tests -q
+        run: |
+          set +e
+          python -m unittest discover -s tests -q > test-output.log 2>&1
+          code=$?
+          cat test-output.log
+          if [ "$code" -ne 0 ]; then
+            grep -E '^(FAIL|ERROR):' test-output.log | while IFS= read -r line; do
+              echo "::error title=Test failure::$line"
+            done
+            {
+              echo '## Test failures'
+              echo '```'
+              grep -A 25 -E '^(FAIL|ERROR):' test-output.log | head -n 300
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
       - name: Contract/schema validation
         run: |
           python -m pip install -r requirements-dev.txt
