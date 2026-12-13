@@ -47,15 +47,25 @@ from typing import Any, BinaryIO, Callable
 
 from .events import EventNormalizer, NormalizedEvent, canonical_json, scope_sha256
 
-# --- version pin (signed certs: gate d140f23 tested_source_sha b99af5c;
-# re-signed v2 7dfedb0 / mirror 875ef1c tested_source_sha 7a2a235 — the
-# binary fingerprint and CLI version are identical across both) ---
-PINNED_CLI_VERSION = "opencode v2.0.30"
+# --- version pin ---
+# Re-baselined to the installed v2.5.1 binary on 2026-12-11 (ADR-002,
+# user decision D-PIN). The signed M0 certificates (gate d140f23
+# tested_source_sha b99af5c; re-signed v2 7dfedb0 / mirror 875ef1c
+# tested_source_sha 7a2a235) were measured on v2.0.30, fingerprint
+# ddb556472e044be6d757fbc5fefc25b2edd2896ddbc0d388d6178b7b0a639b96.
+# MVP-5 re-verified the v2.5.1 session/prompt/idle contract on 2026-12-12
+# for bounded-proposal-v1 with opencode-go/muse-spark-1.3-contributor
+# on dedicated port 48374 (ADR-002 and
+# docs/evidence/m0/v2.5.1-reverify-20261212/VERIFICATION-REPORT.md).
+# MVP-6 separately governs production write-tool access.
+PINNED_CLI_VERSION = "opencode v2.5.1"
 PINNED_BINARY_SHA256 = (
-    "ddb556472e044be6d757fbc5fefc25b2edd2896ddbc0d388d6178b7b0a639b96"
+    "4f257ba99f62159f66a449b3142b094789a65b24cdfc6954aecb4d707dd3bd05"
 )
 # The certified mapping is the OPENCODE_V2.md blob recorded in the signed
 # gate (v1 recorded 13b9195; v2 transcribed the TURN-ID muse addendum).
+# The historical M0 certificates remain v2.0.30 records. The v2.5.1
+# re-verification covers only the scope above.
 MAPPING_REVISION = (
     "0709ae99c88aa9f33e0056657dd6532d17b4685f "
     "(adopted rows per 13b9195; TURN-ID muse addendum 7a2a235)"
@@ -128,7 +138,7 @@ def probe(binary: str, *, version_out: str | None = None,
     sha = sha256_hex or binary_sha256(binary)
     if sha != PINNED_BINARY_SHA256:
         raise ContractMismatch(
-            "binary sha256 does not match the M0 pinned fingerprint",
+            "binary sha256 does not match the pinned fingerprint",
             detail={"expected": PINNED_BINARY_SHA256, "observed": sha})
     if version_out is None:
         p = subprocess.run([binary, "--version"], capture_output=True,
@@ -136,7 +146,7 @@ def probe(binary: str, *, version_out: str | None = None,
         version_out = p.stdout.decode("utf-8", "replace").strip()
     if version_out != PINNED_CLI_VERSION:
         raise ContractMismatch(
-            "CLI version does not match the M0 pinned version",
+            "CLI version does not match the pinned version",
             detail={"expected": PINNED_CLI_VERSION, "observed": version_out})
     return ProbeResult(binary_path=os.path.realpath(binary), sha256=sha,
                        version=version_out, mapping_revision=MAPPING_REVISION)
@@ -526,7 +536,8 @@ class OpenCodeV2Adapter:
         self.transport = transport
 
     def create_session(self, *, title: str, model: dict, agent: str = "build",
-                       permissions: list | None = None) -> str:
+                       permissions: list | None = None,
+                       location: str | None = None) -> str:
         """OBSERVED: POST /api/session -> body.data.id (ses_…).
         ``model`` is caller-supplied ({providerID, id}); never defaulted."""
         if not isinstance(model, dict) or not model.get("id") \
@@ -536,6 +547,8 @@ class OpenCodeV2Adapter:
                                 "model": model}
         if permissions is not None:
             body["permissions"] = permissions
+        if location is not None:
+            body["location"] = {"directory": location}
         r = self.transport.call("POST", "/api/session", body)
         if not r.ok or not isinstance(r.data, dict) or not r.data.get("id"):
             raise ContractMismatch("session create failed",

@@ -186,5 +186,36 @@ class NoAutoSwitch(P4TestCase):
             self.config.approval_channel_verified = saved
 
 
+class T17PolicyWiringProvenance(P4TestCase):
+    """F2 complement: the supervisor records the start request as the
+    task approval (select() is the only selection means; the start's
+    user_request_ref IS the user's explicit model decision) and
+    preserves honest billing in the approval row."""
+
+    def test_start_maps_request_ref_to_user_decision_ref(self):
+        self.backend.steps = [outcome_completed()]
+        env = self.call("worker_start", self.start_args(rid()))
+        assert_envelope(self, env, "worker_start")
+        jid = env["data"]["job"]["job_id"]
+        self.wait_for(jid, ("completed",))
+        rec = self.sup._model_policy().approval(jid)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.model, "fake/free")
+        self.assertEqual(rec.user_decision_ref, "req/2026/0001")
+        self.assertEqual(len(self.sup._model_policy().history(jid)), 1)
+
+    def test_unknown_billing_preserved_in_approval_row(self):
+        self.backend.steps = [outcome_completed()]
+        env = self.call("worker_start",
+                        self.start_args(rid(), model="fake/unknown"))
+        assert_envelope(self, env, "worker_start")
+        jid = env["data"]["job"]["job_id"]
+        self.wait_for(jid, ("completed",))
+        rec = self.sup._model_policy().approval(jid)
+        self.assertEqual(rec.billing_class, "unknown")
+        att = self.sup._latest_attempt_read(jid)
+        self.assertEqual(att["billing_class"], "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

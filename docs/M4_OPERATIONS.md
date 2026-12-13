@@ -1,3 +1,5 @@
+> **Historical note:** this document describes the earlier M4 manually-managed inspect setup and is kept for reference. The current architecture (MCP HTTP gateway, dedicated OpenCode instance, local out-of-band approval) is described in the README and docs/adr/.
+
 # M4 운영 참고자료 — Mac mini, 수동 관리 inspect
 
 > 공개 소스와 함께 제공하는 참고 절차입니다. 자동 설치 스크립트가 아니며,

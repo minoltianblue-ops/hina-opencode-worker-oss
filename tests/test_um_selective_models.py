@@ -257,5 +257,30 @@ class UM3SelectionRecorded(PolicyTestCase):
         self.assertEqual(len(self.policy.records()), 1)
 
 
+class UMPolicyReuseOverSupervisorCatalog(PolicyTestCase):
+    """F2 complement: the policy is duck-typed against the REAL
+    supervisor ModelCatalog — the exact reuse the dispatch wiring
+    relies on (no shim catalog)."""
+
+    def test_select_plan_roundtrip_over_supervisor_catalog(self):
+        from hina_opencode_worker.supervisor import ModelCatalog
+        cat = ModelCatalog()
+        cat.add("fake/free", "free", probe_status="live_verified")
+        cat.add("fake/unc", "unknown", probe_status="live_verified")
+        policy = ModelSelectionPolicy(cat, db_path=self.tmp / "reuse.sqlite",
+                                      clock=lambda: CLOCK)
+        self.addCleanup(policy.close)
+        rec = policy.select("t1", "fake/free", user_decision_ref="ui/1",
+                            decided_by="user:owner")
+        self.assertEqual(rec.billing_class, "free")
+        plan = policy.plan_dispatch("t1", requested_model="fake/free")
+        self.assertEqual(plan.model, "fake/free")
+        self.assertEqual(policy.verify_effective(plan, "fake/free"),
+                         "fake/free")
+        rec2 = policy.select("t1", "fake/unc", user_decision_ref="ui/2",
+                             decided_by="user:owner")
+        self.assertEqual(rec2.billing_class, "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

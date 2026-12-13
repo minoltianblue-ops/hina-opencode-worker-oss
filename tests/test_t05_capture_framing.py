@@ -284,13 +284,13 @@ class TestProbeAndArgv(unittest.TestCase):
 
     def test_fingerprint_mismatch_blocks(self):
         with self.assertRaises(ContractMismatch):
-            probe("/nonexistent", version_out="opencode v2.0.30",
+            probe("/nonexistent", version_out="opencode v2.5.1",
                   sha256_hex="0" * 64)
 
     def test_pinned_pair_passes(self):
         from hina_opencode_worker.opencode_v2 import (MAPPING_REVISION,
                                                       PINNED_BINARY_SHA256)
-        r = probe("/nonexistent", version_out="opencode v2.0.30",
+        r = probe("/nonexistent", version_out="opencode v2.5.1",
                   sha256_hex=PINNED_BINARY_SHA256)
         self.assertEqual(r.mapping_revision, MAPPING_REVISION)
 

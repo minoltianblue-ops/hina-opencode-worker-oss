@@ -1,0 +1,14 @@
+{
+  "bind_host": "127.0.0.1",
+  "port": 8898,
+  "socket": "/Users/example/Library/Application Support/HinaOpenCodeWorker/run/supervisor.sock",
+  "tools": "/Users/example/Projects/hina-opencode-worker/docs/contracts/mcp-tools.json",
+  "python": "/opt/anaconda3/bin/python3",
+  "bearer_token_file": "/Users/example/Library/Application Support/HinaOpenCodeWorker/keys/mcp-gateway-token",
+  "allowed_tools": ["worker_catalog", "worker_status", "worker_result"],
+  "allowed_origins": [],
+  "request_timeout_seconds": 40,
+  "max_concurrent_requests": 4,
+  "proxy_log": "/Users/example/Library/Application Support/HinaOpenCodeWorker/logs/mcp-http-gateway-proxy.log",
+  "log_file": "/Users/example/Library/Application Support/HinaOpenCodeWorker/logs/mcp-http-gateway.log"
+}

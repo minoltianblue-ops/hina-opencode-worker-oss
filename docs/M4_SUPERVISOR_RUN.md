@@ -1,3 +1,5 @@
+> **Historical note:** this document describes the earlier M4 manually-managed inspect setup and is kept for reference. The current architecture (MCP HTTP gateway, dedicated OpenCode instance, local out-of-band approval) is described in the README and docs/adr/.
+
 > Historical operator reference, not a portable one-command installer. Verify privileges, process ownership and environment before live operations.
 
 # M4-A2 — supervisor 관리 실행(runbook)

@@ -1,0 +1,448 @@
+#!/bin/sh
+# DRAFT ONLY: user Aqua/login LaunchAgent, never a pre-login boot service.
+# Materialize and independently review ALL placeholders before installation.
+# This shim starts exactly one OpenCode server: the worker's own dedicated
+# instance (ADR-004). It never inspects, adopts, signals or reconfigures any
+# other OpenCode process -- not the Desktop bundle, not the shared installed
+# service, not another agent's --stdio server. The only PIDs it ever signals are
+# direct children this invocation captured from $!.
+# Start order: dedicated OpenCode server -> supervisor wrapper -> MCP HTTP
+# gateway. Stop order is the reverse.
+# Exit 0: operator stop with owned children confirmed exited; 78: refusal or
+# incomplete cleanup; 70: owned process died. launchd retries nonzero exits
+# indefinitely at its throttle: inner retry budgets reset on each outer start.
+# Each pidfile is removed once its child's exit is confirmed; a child that could
+# not be confirmed dead keeps its pidfile as evidence. A pidfile still naming a
+# live PID blocks a start only when that process is the matching chain process;
+# an unrelated process that reused the number (reboot, PID wraparound) is logged
+# as a stale pidfile and ignored, never signalled.
+set -u
+umask 077
+
+ROOT="__SUPERVISOR_ROOT__"
+PY="__PYTHON3__"
+MODEL="__MODEL__"
+PROBE="__MODEL_PROBE_STATUS__"
+AUTOMATIC_POLICY="__AUTOMATIC_POLICY__"
+CATALOG_GATE="__CATALOG_GATE__"
+LOCAL_APPROVAL="__LOCAL_APPROVAL__"
+OPENCODE_BINARY="__OPENCODE_BINARY__"
+OPENCODE_SHA256="__OPENCODE_SHA256__"
+OPENCODE_LAUNCHER="__OPENCODE_LAUNCHER__"
+SERVER_PORT="__SERVER_PORT__"
+GATEWAY_PORT="__GATEWAY_PORT__"
+GATEWAY_CONFIG="__GATEWAY_CONFIG__"
+OPENCODE_TIMEOUT="30"
+READY_TIMEOUT="60"
+GATEWAY_TIMEOUT="15"
+TERM_GRACE="15"
+OPENCODE_PID=""
+WRAPPER=""
+GATEWAY=""
+stop_requested=0
+# Define the pidfile paths before the EXIT trap is installed: cleanup may run
+# on an early refusal that never reached the child-start section.
+OPENCODE_PID_FILE="$ROOT/run/opencode.pid"
+WRAPPER_PID="$ROOT/run/wrapper.pid"
+GATEWAY_PID_FILE="$ROOT/run/gateway.pid"
+
+# Never inherit a password from the caller's environment: the only copy the
+# shim holds is a plain (non-exported) shell variable between reading the
+# private file and the wrapper launch line.
+unset OPENCODE_PASSWORD 2>/dev/null || :
+
+log() { printf '%s stack-order: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
+die() { log "REFUSE: $*"; exit 78; }
+pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+check_stop() { [ "$stop_requested" -eq 0 ] || exit 0; }
+
+# --check is purely descriptive: no launchctl, port probe, writes or signals.
+if [ "${1:-}" = "--check" ]; then
+  echo "DRAFT: starts only the worker's own dedicated OpenCode server (ADR-004)"
+  echo "start: server listener/argv/hash -> wrapper READY -> gateway listener + healthz"
+  echo "monitor: server + wrapper + gateway; any owned death stops the chain"
+  echo "stop: gateway -> wrapper -> server; no shim SIGKILL; survivors mean exit 78"
+  echo "Aqua login only; other OpenCode processes are never inspected or signalled"
+  echo "outer launchd retries are unbounded"
+  exit 0
+fi
+[ "$#" -eq 0 ] || die "unsupported argument"
+
+# Install traps BEFORE any child can be spawned. A signal only sets a flag:
+# even if it lands between '&' and '$!', the child PID is recorded before exit.
+trap 'stop_requested=1' TERM INT
+teardown_child() {
+  # Use only a direct child captured by $!, NEVER a PID loaded from a file.
+  child_pid="$1"; child_label="$2"; pidfile="${3:-}"
+  [ -n "$child_pid" ] || return 0
+  if pid_alive "$child_pid"; then
+    parent="$(ps -p "$child_pid" -o ppid= 2>/dev/null | tr -d ' ')"
+    [ "$parent" = "$$" ] || { log "$child_label ownership unverified; not signalled"; return 1; }
+    log "SIGTERM $child_label pid=$child_pid"
+    kill -TERM "$child_pid" 2>/dev/null || :
+    elapsed=0
+    while pid_alive "$child_pid" && [ "$elapsed" -lt "$TERM_GRACE" ]; do
+      sleep 1; elapsed=$((elapsed + 1))
+    done
+    if pid_alive "$child_pid"; then
+      log "$child_label still alive; cleanup incomplete (no shim SIGKILL)"
+      return 1
+    fi
+  fi
+  wait "$child_pid" 2>/dev/null || :
+  # The child is confirmed gone. Remove its pidfile only while it still names
+  # exactly this child: a replaced or unreadable file is left untouched.
+  if [ -n "$pidfile" ] && [ -f "$pidfile" ]; then
+    recorded="$(cat "$pidfile" 2>/dev/null)" || recorded=""
+    [ "$recorded" = "$child_pid" ] && rm -f "$pidfile"
+  fi
+  log "$child_label exit confirmed"
+  return 0
+}
+cleanup() {
+  result=$?
+  trap - EXIT
+  trap '' TERM INT
+  teardown_child "$GATEWAY" gateway "$GATEWAY_PID_FILE" || result=78
+  teardown_child "$WRAPPER" wrapper "$WRAPPER_PID" || result=78
+  teardown_child "$OPENCODE_PID" opencode "$OPENCODE_PID_FILE" || result=78
+  [ "$result" -ne 0 ] || log "owned chain stopped cleanly"
+  exit "$result"
+}
+trap cleanup EXIT
+
+for value in "$ROOT" "$PY" "$MODEL" "$PROBE" "$AUTOMATIC_POLICY" "$CATALOG_GATE" "$LOCAL_APPROVAL" \
+             "$OPENCODE_BINARY" "$OPENCODE_SHA256" "$OPENCODE_LAUNCHER" \
+             "$SERVER_PORT" "$GATEWAY_PORT" "$GATEWAY_CONFIG"; do
+  case "$value" in ''|*__*) die "unresolved installation input" ;; esac
+done
+case "$CATALOG_GATE" in
+  BLOCKED|PASS) ;;
+  *) die "invalid catalog gate" ;;
+esac
+case "$AUTOMATIC_POLICY" in
+  bounded-proposal-v1|none) ;;
+  *) die "invalid automatic policy" ;;
+esac
+case "$LOCAL_APPROVAL" in
+  false|true) ;;
+  *) die "invalid local approval setting" ;;
+esac
+if [ "$AUTOMATIC_POLICY" = bounded-proposal-v1 ] && [ "$LOCAL_APPROVAL" = true ]; then
+  die "local approval requires automatic policy none"
+fi
+[ -x "$PY" ] || die "python interpreter unavailable"
+[ -d "$ROOT" ] || die "runtime root missing"
+# These paths are prepared by the separately approved install, never repaired
+# implicitly. Refuse unsafe directories/pidfiles before reading or writing them.
+"$PY" - "$ROOT" <<'PY'
+import os, pathlib, stat, sys
+try:
+    root = pathlib.Path(sys.argv[1])
+    if not (root.is_absolute() and root.resolve() == root):
+        raise ValueError('runtime root must be absolute and canonical')
+    for path in (root, root / 'run', root / 'logs', root / 'keys'):
+        info = path.lstat()
+        if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()):
+            raise ValueError('runtime directory must be owned by this user')
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError('runtime directory must have mode 0700')
+    for name in ('active-release.json', 'opencode.pid', 'wrapper.pid', 'gateway.pid'):
+        path = root / 'run' / name
+        try: info = path.lstat()
+        except FileNotFoundError: continue
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o600):
+            raise ValueError('runtime state must be an owned 0600 regular single-link file')
+except Exception:
+    print('runtime paths require private owned directories and regular state files', file=sys.stderr)
+    sys.exit(78)
+PY
+[ "$?" -eq 0 ] || die "runtime path preflight failed"
+SPEC_JSON="$ROOT/run/active-release.json"
+RELEASE="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["release_dir"])' "$SPEC_JSON")" || die "release record unavailable"
+SUPERVISE="$RELEASE/experiments/m4/a2/supervise_run.py"
+LIVE_ENTRY="$RELEASE/experiments/m4/a3/live_entry.py"
+GATEWAY_MODULE="$RELEASE/src/hina_opencode_worker/mcp_http_gateway.py"
+for file in "$SUPERVISE" "$LIVE_ENTRY" "$GATEWAY_MODULE" "$OPENCODE_LAUNCHER" "$GATEWAY_CONFIG"; do
+  [ -f "$file" ] || die "required release file unavailable"
+done
+LOGS="$ROOT/logs"
+SERVER_URL="http://127.0.0.1:$SERVER_PORT"
+
+# A recorded live PID blocks a start only when it really is the matching chain
+# process: same UID and the exact dedicated-server command (or the launcher
+# before its exec), the wrapper run of this root (this release or a previous
+# one), or this gateway config. Anything else is a stale pidfile from a reused
+# PID number: log one line and continue. Nothing here is ever signalled, and a
+# stale file is not deleted now because the matching child overwrites it.
+check_recorded_pid() {
+  kind="$1"; file="$2"
+  [ -f "$file" ] || return 0
+  recorded="$(cat "$file")"
+  case "$recorded" in ''|*[!0-9]*) die "invalid existing pidfile" ;; esac
+  pid_alive "$recorded" || return 0
+  # Exceptions, never asserts: this must behave the same under python -O.
+  if "$PY" - "$kind" "$recorded" "$PY" "$OPENCODE_BINARY" "$OPENCODE_LAUNCHER" \
+            "$SERVER_PORT" "$SUPERVISE" "$ROOT" "$GATEWAY_CONFIG" <<'PY'
+import os, subprocess, sys
+kind, pid, interpreter, binary, launcher, port, supervise, root, config = sys.argv[1:]
+def describe(*args):
+    return subprocess.check_output(args, text=True, timeout=5).strip()
+try:
+    if not (pid.isdigit() and int(pid) > 0):
+        raise ValueError('invalid recorded pid')
+    if describe('ps', '-p', pid, '-o', 'uid=') != str(os.getuid()):
+        raise ValueError('recorded pid belongs to another user')
+    command = describe('ps', '-p', pid, '-o', 'command=')
+    if kind == 'opencode':
+        expected = (binary + ' serve --hostname 127.0.0.1 --port ' + port,
+                    interpreter + ' ' + launcher)
+        if command not in expected:
+            raise ValueError('not the dedicated server')
+    elif kind == 'wrapper':
+        own = interpreter + ' ' + supervise + ' run --root ' + root + ' '
+        previous = '/experiments/m4/a2/supervise_run.py run --root ' + root + ' '
+        if not (command.startswith(own) or (
+                command.startswith(interpreter + ' ') and previous in command)):
+            raise ValueError('not the wrapper')
+    elif kind == 'gateway':
+        if ' -m hina_opencode_worker.mcp_http_gateway --config ' + config not in command:
+            raise ValueError('not the gateway')
+    else:
+        raise ValueError('unknown recorded pid kind')
+except Exception:
+    sys.exit(1)
+PY
+  then
+    die "existing recorded process alive; refusing duplicate"
+  fi
+  log "stale pidfile $kind.pid (pid $recorded is not a chain process); ignoring"
+}
+check_recorded_pid opencode "$OPENCODE_PID_FILE"
+check_recorded_pid wrapper "$WRAPPER_PID"
+check_recorded_pid gateway "$GATEWAY_PID_FILE"
+
+# Create the private append-only logs up front (0600, owned, single link, no
+# symlink) so no child can inherit launchd's own log mode.
+"$PY" - "$ROOT" <<'PY'
+import os, pathlib, stat, sys
+try:
+    root = pathlib.Path(sys.argv[1])
+    for name in ('opencode-dedicated.out.log', 'opencode-dedicated.err.log',
+                 'wrapper.out.log', 'wrapper.err.log',
+                 'mcp-http-gateway.out.log', 'mcp-http-gateway.err.log'):
+        path = root / 'logs' / name
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
+                raise ValueError('log file must be an owned private regular file')
+        finally:
+            os.close(fd)
+except Exception:
+    print('private log preflight failed', file=sys.stderr); sys.exit(78)
+PY
+[ "$?" -eq 0 ] || die "preflight failed"
+check_stop
+
+# Start the dedicated server. The launcher validates its own private paths,
+# pinned binary and free port, then execs the server under the launcher's PID.
+log "starting dedicated opencode server"
+"$PY" "$OPENCODE_LAUNCHER" >>"$LOGS/opencode-dedicated.out.log" 2>>"$LOGS/opencode-dedicated.err.log" &
+OPENCODE_PID=$!
+printf '%s\n' "$OPENCODE_PID" > "$OPENCODE_PID_FILE" || die "opencode pidfile failed"
+chmod 600 "$OPENCODE_PID_FILE" || die "opencode pidfile mode failed"
+
+# The listener must be exactly one loopback record owned by THIS child, running
+# the exact reviewed argv, mapped from the pinned binary whose disk hash still
+# matches. Exceptions (never asserts) keep this strict under python -O.
+_i=0
+while :; do
+  check_stop
+  pid_alive "$OPENCODE_PID" || die "dedicated server exited before READY"
+  if "$PY" - "$OPENCODE_BINARY" "$OPENCODE_SHA256" "$SERVER_PORT" "$OPENCODE_PID" <<'PY'
+import hashlib, os, pathlib, subprocess, sys
+binary, digest, port_text, child = sys.argv[1:]
+def run(*args):
+    return subprocess.check_output(args, text=True, timeout=5).strip()
+try:
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError('dedicated port out of range')
+    path = pathlib.Path(binary)
+    if not (path.is_absolute() and path.resolve() == path):
+        raise ValueError('dedicated binary must be absolute and canonical')
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError('dedicated binary hash mismatch')
+    records = run('lsof', '-nP', '-iTCP:' + str(port), '-sTCP:LISTEN', '-Fpn').splitlines()
+    pids = {line[1:] for line in records if line.startswith('p')}
+    names = {line[1:] for line in records if line.startswith('n')}
+    if not (len(pids) == 1 and names == {'127.0.0.1:' + str(port)}):
+        raise ValueError('dedicated listener must have one exact loopback owner')
+    pid = pids.pop()
+    if pid != child:
+        raise ValueError('dedicated listener is not this owned child')
+    if not (pid.isdigit() and int(run('ps', '-p', pid, '-o', 'uid=')) == os.getuid()):
+        raise ValueError('dedicated process owner mismatch')
+    if run('ps', '-p', pid, '-o', 'command=') != (
+            binary + ' serve --hostname 127.0.0.1 --port ' + str(port)):
+        raise ValueError('dedicated command mismatch')
+    mapped = run('lsof', '-a', '-p', pid, '-d', 'txt', '-Fn').splitlines()
+    if 'n' + binary not in mapped:
+        raise ValueError('dedicated mapped executable mismatch')
+except Exception:
+    sys.exit(1)
+PY
+  then break; fi
+  [ "$_i" -lt "$OPENCODE_TIMEOUT" ] || die "dedicated server identity/listener timeout"
+  sleep 1; _i=$((_i + 1))
+done
+check_stop
+
+# The wrapper parses --child-cmd with shlex, never through another shell.
+set -- "$PY" "$LIVE_ENTRY" --root "$ROOT" --server-url "$SERVER_URL" \
+       --binary "$OPENCODE_BINARY" --model "$MODEL" --model-probe-status "$PROBE" \
+       --automatic-policy "$AUTOMATIC_POLICY"
+if [ "$AUTOMATIC_POLICY" = none ]; then
+  set -- "$@" --session-api-permissions
+  if [ "$LOCAL_APPROVAL" = true ]; then set -- "$@" --local-approval; fi
+fi
+CHILD="$("$PY" -c 'import shlex,sys; print(shlex.join(sys.argv[1:]))' "$@" --gate "$CATALOG_GATE")" || die "child argv failed"
+check_stop
+
+# The wrapper (and, through its environment, its child) needs OPENCODE_PASSWORD.
+# The helper applies the launcher's ownership/mode/single-link/length checks and
+# prints only the value. Trace output is a log: disable it first so the value can
+# never reach stderr. The shim never exports the variable: a command-prefix
+# assignment puts it only in the wrapper process environment, and the plain
+# shell variable is unset on the next line so no later subshell inherits it.
+set +x 2>/dev/null || :
+OPENCODE_PASSWORD="$("$PY" - "$ROOT" <<'PY'
+import os, pathlib, stat, sys
+PASSWORD_LIMIT = 4096
+root = pathlib.Path(sys.argv[1])
+try:
+    if root.resolve() != root:
+        raise ValueError('runtime root must be canonical')
+    path = root / 'keys/opencode-server-password'
+    if path.resolve() != path:
+        raise ValueError('noncanonical path')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
+            raise ValueError('unsafe password file')
+        chunks = []
+        remaining = PASSWORD_LIMIT + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b''.join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > PASSWORD_LIMIT:
+        raise ValueError('unsafe server password')
+    try:
+        value = raw.decode('ascii')
+    except UnicodeDecodeError:
+        raise ValueError('unsafe server password') from None
+    if value.endswith('\n'):
+        value = value[:-1]
+    if (len(value) < 32 or not value.isprintable()
+            or any(char.isspace() for char in value)):
+        raise ValueError('unsafe server password')
+except Exception:
+    sys.exit(1)
+print(value)
+PY
+)" || die "server password unavailable"
+export M4_A3_LIVE=1
+log "starting wrapper"
+OPENCODE_PASSWORD="$OPENCODE_PASSWORD" "$PY" "$SUPERVISE" run --root "$ROOT" --child-cmd "$CHILD" >>"$LOGS/wrapper.out.log" 2>>"$LOGS/wrapper.err.log" &
+WRAPPER=$!
+unset OPENCODE_PASSWORD
+printf '%s\n' "$WRAPPER" > "$WRAPPER_PID" || die "wrapper pidfile failed"
+chmod 600 "$WRAPPER_PID" || die "wrapper pidfile mode failed"
+_i=0
+while :; do
+  check_stop
+  pid_alive "$WRAPPER" || die "wrapper exited before READY"
+  # This loop waits for the wrapper, but the dedicated server it wraps must
+  # not die unnoticed: watch every child started so far on every iteration.
+  pid_alive "$OPENCODE_PID" || die "dedicated server exited during wrapper startup"
+  if "$PY" "$SUPERVISE" status --root "$ROOT" >/dev/null 2>&1; then
+    # A readiness probe can race with a child that just died; confirm both
+    # are still alive before the gateway is allowed to start.
+    pid_alive "$WRAPPER" || die "wrapper exited during READY check"
+    pid_alive "$OPENCODE_PID" || die "dedicated server exited during wrapper startup"
+    break
+  fi
+  [ "$_i" -lt "$READY_TIMEOUT" ] || die "wrapper READY timeout"
+  sleep 1; _i=$((_i + 1))
+done
+check_stop
+
+log "starting gateway"
+PYTHONPATH="$RELEASE/src" "$PY" -m hina_opencode_worker.mcp_http_gateway --config "$GATEWAY_CONFIG" >>"$LOGS/mcp-http-gateway.out.log" 2>>"$LOGS/mcp-http-gateway.err.log" &
+GATEWAY=$!
+printf '%s\n' "$GATEWAY" > "$GATEWAY_PID_FILE" || die "gateway pidfile failed"
+chmod 600 "$GATEWAY_PID_FILE" || die "gateway pidfile mode failed"
+_i=0
+while :; do
+  check_stop
+  pid_alive "$GATEWAY" || die "gateway exited before READY"
+  pid_alive "$OPENCODE_PID" || die "dedicated server exited during gateway startup"
+  pid_alive "$WRAPPER" || die "wrapper exited during gateway startup"
+  if "$PY" - "$GATEWAY_PORT" "$GATEWAY" <<'PY'
+import json, subprocess, sys, urllib.request
+port_text, child = sys.argv[1:]
+try:
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError('gateway port out of range')
+    records = subprocess.check_output(
+        ['lsof', '-nP', '-iTCP:' + str(port), '-sTCP:LISTEN', '-Fpn'],
+        text=True, timeout=5).splitlines()
+    pids = {line[1:] for line in records if line.startswith('p')}
+    names = {line[1:] for line in records if line.startswith('n')}
+    if not (len(pids) == 1 and names == {'127.0.0.1:' + str(port)}):
+        raise ValueError('gateway listener must have one exact loopback owner')
+    if pids.pop() != child:
+        raise ValueError('gateway listener is not this owned child')
+    with urllib.request.build_opener(
+            urllib.request.ProxyHandler({})).open(
+            'http://127.0.0.1:' + str(port) + '/healthz', timeout=2) as response:
+        if response.status != 200:
+            raise ValueError('gateway health status')
+        body = json.loads(response.read(65536).decode('utf-8'))
+    if body != {'status': 'ok'}:
+        raise ValueError('gateway health body')
+except Exception:
+    sys.exit(1)
+PY
+  then
+    pid_alive "$GATEWAY" || die "gateway exited during readiness check"
+    pid_alive "$OPENCODE_PID" || die "dedicated server exited during gateway startup"
+    pid_alive "$WRAPPER" || die "wrapper exited during gateway startup"
+    break
+  fi
+  [ "$_i" -lt "$GATEWAY_TIMEOUT" ] || die "gateway health/listener timeout"
+  sleep 1; _i=$((_i + 1))
+done
+
+log "chain started: dedicated opencode + wrapper + gateway"
+while :; do
+  check_stop
+  for child in "$OPENCODE_PID" "$WRAPPER" "$GATEWAY"; do
+    pid_alive "$child" || { log "owned process exited; stopping chain"; exit 70; }
+  done
+  sleep 1
+done

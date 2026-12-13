@@ -2,17 +2,20 @@
 
 ## Verified components (scoped)
 
-- M1: execution journal, supervisor, V2 adapter, worktree/artifact primitives and MCP contract tests.
-- M2: follow-up and operation policy behavior, offline regression tests.
-- M3: model/capability policy and crash recovery primitives, offline regressions.
-- M4: manually managed local transport and inspect flow tested on the original Mac.
+- Execution journal, supervisor, OpenCode V2 adapter, worktree/artifact primitives, and MCP contract tests (offline).
+- Model/capability policy, follow-up, crash-recovery, and duplicate-suppression behavior (offline regression tests).
+- Streamable HTTP MCP gateway with Bearer auth and bind restrictions (offline tests; live on the operator's tailnet-only setup).
+- Dedicated OpenCode instance with Session API "ask" permission mode and local out-of-band approval round trip (operator's Mac).
+- Job start/wait/result/follow-up/cancel and restart recovery exercised end to end on the operator's setup.
+
+These are scoped results on one setup, not a universal deployment guarantee.
 
 ## Contribution opportunities
 
 - Portable installation and configuration without implicit credentials.
 - More independent security and interoperability tests across OpenCode versions.
-- Portable CI, explicit permission/cancellation integration, well-scoped observability.
-- Documentation and usability improvements, safe operation under failures.
+- Portable CI, well-scoped observability, documentation, and usability improvements.
+- Queueing/multi-job scheduling design that preserves the approval and idempotency invariants.
 - Opt-in restart/autostart design with process ownership and recovery validation.
 
-All live mutation/develop capabilities and automatic services require separate validation. A private original-machine result is not a universal deployment guarantee.
+All live mutation/develop capabilities and automatic services require separate validation.

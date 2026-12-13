@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+py=python3
+if [ -x /opt/anaconda3/bin/python3 ]; then
+  py=/opt/anaconda3/bin/python3
+fi
+PYTHONSAFEPATH=1 PYTHONPATH="$repo/src" exec "$py" -m hina_opencode_worker.dots_bridge "$@"

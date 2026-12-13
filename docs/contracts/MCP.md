@@ -95,3 +95,19 @@ job snapshot의 `pending_approvals`가 action/scope_summary/scope_sha256/attempt
 승인 유효기간은 발급 후 15분(기술 토큰 TTL, 작업 제한시간 아님). 만료 시 job=needs_attention, backend pending 여부 재확인. 초기 제품에서는 로컬 관리자 `approval renew <approval_id>`의 명시 요청으로만 generation+1의 새 approval을 만든다(미구현 예정 명령). 자동 승인·모델 전환·부분 변경 삭제 없음. 새 scope면 새 사용자 확인이 필요하다. 이미 접수된 approve의 동일 request replay는 TTL/state 재검사보다 request journal 조회가 먼저다.
 
 start 성공은 job와 첫 attempt intent를 함께 저장하여 active_attempt_id를 반드시 반환한다. 아직 Worktree가 없으면 workspace=null이다. 따라서 시작 직후에도 정확한 attempt에 cancel을 보낼 수 있다. 완료 snapshot이 없을 때 worker_result는 RESULT_NOT_READY; 전체 job 상태는 worker_status로 조회한다.
+
+## 8. 선택형 bounded-proposal-v1 자동 정책
+
+기본 비활성인 배치 설정이며 호출자가 승인 필드를 추가해 켤 수 없다. 활성 상태의
+catalog는 `profiles=["develop"]`, `inspect=false`, `automatic_proposals=true`,
+`automatic_shell_tests=false`, `approval_channel=false`를 반환한다. 새 MCP 인자는 없다.
+inspect/legacy dispatch, busy steer/queue, 임의 verification_commands는 기존 오류 코드
+FORBIDDEN으로 거절한다. 허용 범위는 검증된 격리 Worktree의 regular-file 생성/교체와
+Python 구문 분석뿐이다. 일반 테스트 실행·삭제·이동·링크·외부 작업은 지원하지 않는다.
+
+원본 start journal에 policy revision을 고정한다. 정책이 제거되거나 달라지면 후속
+실행은 거절하며 legacy backend로 강등하지 않는다. 같은 request replay는 기존 영수증을
+반환하고 파일 적용/모델 요청을 반복하지 않는다. `backend_events`의 추가 종류
+`automatic_policy`는 `origin=policy`인 supervisor 감사 이벤트로, 사람이 승인했거나
+backend가 관측했다고 해석하지 않는다. 기존 approvals 원장은 자동 승인으로 채우지 않는다.
+상세 제한과 활성화/원복은 [운영 계약](../AUTO_POLICY_OPERATIONS.md)을 따른다.

@@ -3,8 +3,8 @@
 # dependency requires explicit coordinator approval.
 [project]
 name = "hina-opencode-worker"
-version = "0.1.0"
-description = "Persistent approval-aware ChatGPT-to-OpenCode worker for macOS"
+version = "0.2.0"
+description = "Persistent approval-aware MCP bridge between remote AI clients and local OpenCode"
 requires-python = ">=3.12"
 dependencies = []
 
