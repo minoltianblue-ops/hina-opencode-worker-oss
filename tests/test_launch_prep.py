@@ -307,8 +307,8 @@ class LaunchPrep(unittest.TestCase):
         # Generous waits: readiness probes spawn Python subprocesses, and
         # on slow CI runners a healthy fake child needs well over 2s to be
         # observed ready. Refusal scenarios just take longer to refuse.
-        overrides = {'OPENCODE_TIMEOUT': '10', 'READY_TIMEOUT': '10',
-                     'GATEWAY_TIMEOUT': '10', 'TERM_GRACE': '5'}
+        overrides = {'OPENCODE_TIMEOUT': '6', 'READY_TIMEOUT': '6',
+                     'GATEWAY_TIMEOUT': '6', 'TERM_GRACE': '3'}
         overrides.update(timeouts or {})
         for key, value in overrides.items():
             text = re.sub(key+r'="[0-9]+"', key+'="'+value+'"', text)

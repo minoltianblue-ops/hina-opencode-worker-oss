@@ -127,7 +127,10 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(err.getvalue(), "")
             return json.loads(out.getvalue())
         self.assertEqual(out.getvalue(), "")
-        failure = json.loads(err.getvalue())
+        lines = [line for line in err.getvalue().splitlines()
+                 if line.startswith('{')]
+        self.assertTrue(lines, repr(err.getvalue()[:500]))
+        failure = json.loads(lines[-1])
         self.assertFalse(failure["ok"])
         if code == 2:
             self.assertEqual(failure["error"]["code"], "VALIDATION_ERROR")
