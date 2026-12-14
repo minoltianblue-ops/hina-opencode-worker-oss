@@ -1,0 +1,19 @@
+name: Diag launch prep
+on:
+  push:
+    paths: ['.github/workflows/diag.yml', 'tests/test_launch_prep.py']
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: macos-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: One launch-prep test
+        env:
+          PYTHONPATH: src
+        run: python -u -m unittest tests.test_launch_prep.LaunchPrep.test_clean_start_order_and_reverse_stop_order -v
