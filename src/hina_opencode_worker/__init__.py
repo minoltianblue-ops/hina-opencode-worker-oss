@@ -5,5 +5,5 @@ P1 scope: storage (store), state machine (state), request idempotency
 schema.sql, states.json.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 CONTRACT_VERSION = "0.3"

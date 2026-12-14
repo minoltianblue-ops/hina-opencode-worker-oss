@@ -117,6 +117,9 @@ def git_env(**extra: str) -> dict[str, str]:
     env = os.environ.copy()
     for k in _GIT_ENV_DROP:
         env.pop(k, None)
+    for k in list(env):
+        if k == "GIT_CONFIG" or k.startswith("GIT_CONFIG_"):
+            env.pop(k, None)
     env.update({
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_SYSTEM": "/dev/null",
@@ -132,6 +135,7 @@ def git(cwd, *args: str, input: bytes | None = None,
         check: bool = True) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+         "-c", "core.fsmonitor=false",
          "-C", str(cwd), *args],
         input=input, capture_output=True, env=git_env(),
     )

@@ -38,11 +38,22 @@ import sys
 import threading
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from . import artifacts as art
 from . import operate as opmod
 from . import workspace as ws
+from .capabilities import (
+    CapabilityPolicy,
+    CapabilityPolicyError,
+    CapabilityRegistry,
+)
+from .models import (
+    WAITING_MODEL_SELECTION,
+    ModelPolicyError,
+    ModelSelectionPolicy,
+)
 from .events import (
     KIND_MESSAGE,
     VERDICT_CLI_FAILED,
@@ -52,6 +63,7 @@ from .events import (
     VERDICT_EMPTY_OUTPUT,
     VERDICT_NO_FINAL_ANSWER,
     VERDICT_UNKNOWN,
+    scope_sha256,
 )
 from .opencode_v2 import (
     ApiResponse,
@@ -93,6 +105,8 @@ WAIT_MS_MAX = 25000
 APPROVAL_TTL_S = 15 * 60              # §7: 15 min technical-token TTL
 OPERATE_ATTEMPT_TTL_S = 10 * 60       # Q3/ch7: per-attempt operate TTL
 OPERATE_METHODS = ("operate.plan", "operate.status", "operate.revalidate")
+LOCAL_ADMIN_METHODS = ("local_admin.pending", "local_admin.decide", "local_admin.renew")
+ASK_ALL_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "ask"}]
 CURSOR_TTL_S = 24 * 3600              # §5
 CONTROL_TIMEOUT_S = 5.0               # §4: backend control default budget
 CONTROL_CALLS_MAX = 1                 # §4: one attempt, no auto re-send
@@ -845,7 +859,8 @@ class LiveBackend(SupervisorBackend):
     Mac end-to-end remains documented in PI/A3 evidence."""
 
     def __init__(self, *, binary, server_url, adapter, expected_version=None,
-                 expected_binary_sha256=None, process_runner=None):
+                 expected_binary_sha256=None, process_runner=None,
+                 session_api_permissions: bool = False):
         from .opencode_v2 import OpenCodeV2Adapter, probe as oc_probe
         self.binary = binary
         self.server_url = server_url
@@ -859,6 +874,12 @@ class LiveBackend(SupervisorBackend):
         self.expected_binary_sha256 = expected_binary_sha256
         self._runs: dict[str, BackendRun] = {}
         self._streams: dict[str, _LiveStream] = {}
+        self._proposal_sessions: dict[str, tuple[str, dict]] = {}
+        self._proposal_sent: set[str] = set()
+        self.session_api_permissions = bool(session_api_permissions)
+        self._api_sessions: dict[str, tuple[str, dict]] = {}
+        self._api_sent: set[str] = set()
+        self._api_seen_permissions: dict[str, set[str]] = {}
 
     def probe(self) -> dict:
         res = self._probe(self.binary, version_out=self.expected_version,
@@ -873,6 +894,19 @@ class LiveBackend(SupervisorBackend):
         return True  # catalog policy only; live availability is PI scope
 
     def start(self, *, job_id, attempt_id, model, cwd, prompt) -> BackendRun:
+        if self.session_api_permissions:
+            self._probe(self.binary)
+            provider, _, name = model.partition("/")
+            selected = {"providerID": provider, "id": name}
+            sid = self.adapter.create_session(
+                title=f"hina-{job_id[:12]}", model=selected, location=cwd,
+                permissions=[dict(rule) for rule in ASK_ALL_PERMISSIONS])
+            if not isinstance(sid, str) or not sid or sid in self._api_sessions:
+                raise ContractMismatch("invalid or reused session id")
+            self._check_api_session(sid, fresh=(cwd, selected))
+            self._api_sessions[sid] = (cwd, selected)
+            self._api_seen_permissions[sid] = set()
+            return BackendRun(sid, handle=(cwd, model, prompt, attempt_id))
         provider_id, _, model_id = model.partition("/")
         session_id = self.adapter.create_session(
             title=f"hina-{job_id[:12]}",
@@ -882,7 +916,208 @@ class LiveBackend(SupervisorBackend):
         run.handle = (cwd, model, prompt, attempt_id)
         return run
 
+    def start_proposal(self, *, job_id, attempt_id, model, cwd, prompt):
+        """Session-scoped default deny, trusted neutral cwd, never --auto.
+
+        Static v2.0.30 contract + synthetic tests; activation still requires
+        the separately reviewed no-inference/live contract measurements.
+        """
+        from .automatic_policy import DENY_TOOLS
+        self._probe(self.binary)  # exact certified binary before session creation
+        provider, _, name = model.partition("/")
+        selected = {"providerID": provider, "id": name}
+        sid = self.adapter.create_session(
+            title=f"hina-proposal-{job_id[:12]}", model=selected,
+            location=cwd, permissions=DENY_TOOLS)
+        self._proposal_sessions[sid] = (cwd, selected)
+        data = self._check_proposal_session(sid)
+        if data.get("outcome") or data.get("time", {}).get("idle"):
+            raise ContractMismatch("proposal requires a fresh unused session")
+        run = BackendRun(sid)
+        run.handle = (cwd, model, prompt, attempt_id)
+        self._runs[sid] = run
+        return run
+
+    def _check_proposal_session(self, sid):
+        from .automatic_policy import DENY_TOOLS
+        cwd, model = self._proposal_sessions[sid]
+        response = self.adapter.transport.call("GET", f"/api/session/{sid}")
+        data = response.data
+        if (not response.ok or not isinstance(data, dict)
+                or data.get("id") != sid or data.get("permissions") != DENY_TOOLS
+                or data.get("location", {}).get("directory") != cwd
+                or not isinstance(data.get("model"), dict)
+                or any(data["model"].get(k) != value for k, value in model.items())
+                or data["model"].get("variant", "default") != "default"):
+            raise ContractMismatch("proposal session policy/location/model readback mismatch")
+        return data
+
+    def _wait_proposal(self, run, cancel, deadline_s):
+        """Strict existing-session API: never CLI continue-or-create fallback."""
+        sid = run.session_id
+        data = self._check_proposal_session(sid)
+        if cancel.is_set():
+            return None
+        if sid not in self._proposal_sent:
+            self._proposal_sent.add(sid)  # uncertain send is NEVER retried
+            response = self.adapter.prompt(sid, run.handle[2])
+            if not response.ok:
+                raise ContractMismatch("proposal prompt not acknowledged; never resend")
+            return None
+        pending = self.adapter.transport.call("GET", f"/api/session/{sid}/permission")
+        if not pending.ok or not isinstance(pending.data, list) or pending.data:
+            raise ContractMismatch("proposal permission state is unexpected")
+        if not data.get("time", {}).get("idle"):
+            cancel.wait(min(max(deadline_s, 0), 0.1))
+            return None
+        if data.get("outcome") != "succeeded":
+            return AttemptOutcome(VERDICT_CLI_FAILED, "proposal session did not succeed",
+                                  session_id=sid)
+        response = self.adapter.messages(sid)
+        if not response.ok or not isinstance(response.data, list):
+            raise ContractMismatch("proposal message response invalid")
+        if any(not isinstance(m, dict) for m in response.data):
+            raise ContractMismatch("proposal session has unexpected messages")
+        # Live capture (automatic-policy-live-20261024, raw call-0019 key
+        # metadata): the native message list carries a top-level `idle`
+        # lifecycle marker alongside user/assistant. Accept ONLY the measured
+        # envelope — keys exactly id/type/time/outcome, time key exactly
+        # created, a nonempty string id, outcome matching the succeeded session,
+        # and a positive-int (never bool) created equal to the session's
+        # positive-int
+        # time.idle. Any other field (error, unexpected, content) or unknown
+        # type stays refused; the export's content_types is sanitizer-only.
+        idle_ts = data["time"].get("idle")
+        for m in response.data:
+            if m.get("type") == "idle":
+                time_box = m.get("time")
+                if (set(m) != {"id", "type", "time", "outcome"}
+                        or not isinstance(m.get("id"), str)
+                        or not m["id"]
+                        or m.get("outcome") != data.get("outcome")
+                        or not isinstance(time_box, dict)
+                        or set(time_box) != {"created"}
+                        or type(time_box["created"]) is not int
+                        or type(idle_ts) is not int
+                        or not time_box["created"] > 0
+                        or not idle_ts > 0
+                        or time_box["created"] != idle_ts):
+                    raise ContractMismatch(
+                        "proposal idle envelope does not match the session")
+            elif m.get("type") not in (
+                    "user", "assistant", "agent-switched", "model-switched"):
+                raise ContractMismatch("proposal session has unexpected messages")
+        assistants = [m for m in response.data if m.get("type") == "assistant"]
+        if len(assistants) != 1:
+            raise ContractMismatch("proposal requires exactly one assistant message")
+        message = assistants[0]
+        if message.get("error") or not message.get("time", {}).get("completed"):
+            raise ContractMismatch("proposal assistant completion not proven")
+        _, selected = self._proposal_sessions[sid]
+        if (not isinstance(message.get("model"), dict)
+                or any(message["model"].get(k) != value for k, value in selected.items())
+                or message["model"].get("variant", "default") != "default"):
+            raise ContractMismatch("proposal assistant used unexpected model")
+        content = message.get("content", [])
+        if not isinstance(content, list) or any(
+                not isinstance(p, dict) or p.get("type") not in ("text", "reasoning")
+                or not isinstance(p.get("text"), str) for p in content):
+            raise ContractMismatch("proposal contained a tool or unknown content")
+        answer = "".join(p["text"] for p in content if p.get("type") == "text")
+        return AttemptOutcome(VERDICT_COMPLETED, "proposal session succeeded",
+                              session_id=sid, answer_text=answer,
+                              raw_stdout=json.dumps(response.data).encode())
+
+    @staticmethod
+    def _matches_model(model, selected):
+        return (isinstance(model, dict) and model.get("variant") == "default"
+                and all(model.get(k) == v for k, v in selected.items()))
+
+    def _check_api_session(self, sid, *, fresh=None):
+        cwd, selected = fresh or self._api_sessions[sid]
+        response = self.adapter.transport.call("GET", f"/api/session/{sid}")
+        data = response.data
+        if (not response.ok or not isinstance(data, dict) or data.get("id") != sid
+                or data.get("permissions") != ASK_ALL_PERMISSIONS
+                or not isinstance(data.get("location"), dict)
+                or data["location"].get("directory") != cwd
+                or not self._matches_model(data.get("model"), selected)
+                or not isinstance(data.get("time", {}), dict)):
+            raise ContractMismatch("session policy/location/model readback mismatch")
+        if sid not in self._api_sent and (data.get("outcome") or data.get("time", {}).get("idle")):
+            raise ContractMismatch("requires a fresh unused session")
+        return data
+
+    def _api_permissions(self, sid):
+        response = self.adapter.transport.call("GET", f"/api/session/{sid}/permission")
+        if not response.ok or not isinstance(response.data, list):
+            raise ContractMismatch("session permission response invalid")
+        for pr in response.data:
+            if (not isinstance(pr, dict) or pr.get("sessionID") != sid
+                    or not isinstance(pr.get("id"), str) or not pr["id"]
+                    or not isinstance(pr.get("action"), str) or not pr["action"]
+                    or not isinstance(pr.get("resources"), list)
+                    or (pr.get("save") is not None and not isinstance(pr["save"], list))
+                    or not all(isinstance(s, str) for s in pr["resources"] + (pr.get("save") or []))):
+                raise ContractMismatch("session permission request invalid")
+        return response.data
+
+    def _wait_session_api(self, run, cancel, deadline_s, on_permission):
+        sid = run.session_id
+        data = self._check_api_session(sid)
+        if cancel.is_set():
+            return None
+        if sid not in self._api_sent:
+            self._api_sent.add(sid)
+            if not self.adapter.prompt(sid, run.handle[2]).ok:
+                raise ContractMismatch("session prompt not acknowledged; never resend")
+            return None
+        pending = self._api_permissions(sid)
+        seen = self._api_seen_permissions[sid]
+        for pr in pending:
+            if pr["id"] not in seen:
+                seen.add(pr["id"])
+                on_permission(pr)
+                return None
+        if pending or not data.get("time", {}).get("idle"):
+            cancel.wait(min(max(deadline_s, 0), 0.1))
+            return None
+        if data.get("outcome") != "succeeded":
+            self.release_session(sid)
+            return AttemptOutcome(VERDICT_CLI_FAILED,
+                                  f"session did not succeed ({data.get('outcome')})",
+                                  session_id=sid)
+        response = self.adapter.messages(sid)
+        if (not response.ok or not isinstance(response.data, list)
+                or not all(isinstance(m, dict) for m in response.data)):
+            raise ContractMismatch("session messages invalid")
+        assistants = [m for m in response.data if m.get("type") == "assistant"]
+        _, selected = self._api_sessions[sid]
+        if any(not self._matches_model(m.get("model"), selected) for m in assistants):
+            raise ContractMismatch("session assistant used unexpected model")
+        if (not assistants or assistants[-1].get("error")
+                or not isinstance(assistants[-1].get("time"), dict)
+                or not assistants[-1]["time"].get("completed")):
+            raise ContractMismatch("session assistant completion not proven")
+        answer = ""
+        for message in reversed(assistants):
+            content = message.get("content", [])
+            if not isinstance(content, list):
+                raise ContractMismatch("session assistant content invalid")
+            answer = "".join(p["text"] for p in content if isinstance(p, dict)
+                             and p.get("type") == "text" and isinstance(p.get("text"), str))
+            if answer:
+                break
+        self.release_session(sid)
+        return AttemptOutcome(VERDICT_COMPLETED, "session succeeded", session_id=sid,
+                              answer_text=answer, raw_stdout=json.dumps(response.data).encode())
+
     def wait(self, run, *, cancel, deadline_s, on_permission):
+        if run.session_id in self._proposal_sessions:
+            return self._wait_proposal(run, cancel, deadline_s)
+        if self.session_api_permissions:
+            self.require_owned_session(run.session_id)
+            return self._wait_session_api(run, cancel, deadline_s, on_permission)
         st = self._streams.get(run.session_id)
         if st is None:
             cwd, model, prompt, attempt_id = run.handle
@@ -909,18 +1144,40 @@ class LiveBackend(SupervisorBackend):
         return self.adapter.reconcile(session_id)
 
     def prompt(self, session_id, text, delivery):
+        if session_id in self._proposal_sessions:
+            raise ContractMismatch("proposal sessions refuse busy prompt delivery")
         return self.adapter.prompt(session_id, text, delivery=delivery)
 
+    def require_owned_session(self, session_id):
+        if self.session_api_permissions and session_id not in self._api_sessions:
+            raise WorkerError("APPROVAL_INVALID", "session is no longer owned by this supervisor"
+                              " (reattach after restart is unsupported)")
+
     def pending_permissions(self, session_id):
+        if self.session_api_permissions:
+            self.require_owned_session(session_id)
+            self._check_api_session(session_id)
+            return self._api_permissions(session_id)
         return self.adapter.pending_permissions(session_id)
 
     def reply_permission(self, session_id, request_id, decision):
         return self.adapter.reply_permission(
             session_id, request_id, decision).ok
 
+    def release_session(self, session_id: str) -> None:
+        self._api_sessions.pop(session_id, None)
+        self._api_sent.discard(session_id)
+        self._api_seen_permissions.pop(session_id, None)
+        self._runs.pop(session_id, None)
+        self._proposal_sessions.pop(session_id, None)
+        self._proposal_sent.discard(session_id)
+
     def cancel(self, run):
-        ack = self.adapter.interrupt(run.session_id)
-        return self.adapter.confirm_cancel(run.session_id, ack=ack)
+        try:
+            ack = self.adapter.interrupt(run.session_id)
+            return self.adapter.confirm_cancel(run.session_id, ack=ack)
+        finally:
+            self.release_session(run.session_id)
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1245,14 @@ def _rfc3339(epoch: float) -> str:
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def _expiry_epoch(value):
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return 0
+
+
 def _sanitize(text: str) -> str:
     text, _ = art.redact_text(text or "")
     return text[:2000]
@@ -1002,6 +1267,8 @@ class SupervisorConfig:
                  profiles=("inspect", "develop"),
                  develop_enforcement_verified=False,
                  approval_channel_verified=False,
+                 local_approval_enabled: bool = False,
+                 automatic_policy=None,
                  wait_poll_s=WAIT_POLL_S, dispatch_enabled=True,
                  pool_root=None,
                  operate_profile_path=None, operate_journal_dir=None,
@@ -1010,7 +1277,12 @@ class SupervisorConfig:
         self.gate = gate
         self.profiles = list(profiles)
         self.develop_enforcement_verified = develop_enforcement_verified
+        self.local_approval_enabled = local_approval_enabled is True
         self.approval_channel_verified = approval_channel_verified
+        from .automatic_policy import REVISION
+        if automatic_policy not in (None, REVISION):
+            raise ValueError("unsupported automatic policy revision")
+        self.automatic_policy = automatic_policy
         self.wait_poll_s = wait_poll_s
         self.dispatch_enabled = dispatch_enabled
         self.db_path = os.path.join(self.root, "db", "worker.db")
@@ -1027,6 +1299,11 @@ class SupervisorConfig:
         self.operate_journal_dir = operate_journal_dir or os.path.join(
             self.root, "operate")
         self.operate_attempt_ttl_s = operate_attempt_ttl_s
+
+
+def _expire_pending_approvals(conn, job_id, attempt_id=None):
+    conn.execute("UPDATE approvals SET status='expired' WHERE job_id=? AND status='pending'"
+                 " AND (? IS NULL OR attempt_id=?)", (job_id, attempt_id, attempt_id))
 
 
 class Supervisor:
@@ -1054,6 +1331,8 @@ class Supervisor:
         self._approval_key = _load_or_make_key(
             os.path.join(config.keys_dir, "approval.key"))
         self._approval_journal = ApprovalJournal()
+        # Serialize approval replies, not reads/waits/cancellation or DB I/O.
+        self._approval_reply_lock = threading.Lock()
         self._operate_gate = opmod.OperateGate(
             profile_path=config.operate_profile_path,
             journal_dir=config.operate_journal_dir,
@@ -1077,11 +1356,30 @@ class Supervisor:
             clock=time_fn)
         self._current_job_id: str | None = None
         self._runners: dict[str, threading.Thread] = {}
+        # F2 policy wiring (M3 N1/N2 reuse, no reimplementation): the
+        # supervisor owns the approval authorities and calls them at
+        # dispatch decision points. Policy sqlite connections are
+        # thread-bound (one thread owns a policy instance), so each
+        # thread gets its own instance over the SAME file-backed db
+        # under config.root (synthetic-test roots are temp dirs; no
+        # live writes). The capability registry is shared across
+        # threads and guarded by _policy_guard.
+        self._policy_guard = threading.RLock()
+        self._policy_local = threading.local()
+        self._policy_instances: list = []
+        self._policy_dir = os.path.join(config.root, "policy")
+        os.makedirs(self._policy_dir, mode=0o700, exist_ok=True)
+        self._cap_registry = CapabilityRegistry()
         self._sig = threading.Lock()
         self._uds = None
         self._uds_thread = None
         self._closed = False
         plans = self.store.reconcile_after_restart()
+        # Recovery can park jobs without a runner or a supervisor CAS.
+        self.store.conn.execute(
+            "UPDATE approvals SET status='expired' WHERE status='pending' AND EXISTS"
+            " (SELECT 1 FROM jobs WHERE jobs.job_id=approvals.job_id"
+            " AND state IN ('cancel_requested','cancelled','failed','needs_attention'))")
         for _rid, plan in plans:
             if plan == "resume":
                 self._log.note(f"resuming prepared request {_rid}")
@@ -1103,6 +1401,27 @@ class Supervisor:
         try:
             self.store.close()
         finally:
+            with self._policy_guard:
+                instances, self._policy_instances = \
+                    self._policy_instances, []
+            for p in instances:
+                try:
+                    p.close()
+                except Exception:
+                    pass
+            try:
+                local_model = getattr(self._policy_local, "model_policy",
+                                      None)
+                if local_model is not None:
+                    local_model.close()
+            except Exception:
+                pass
+            try:
+                local_cap = getattr(self._policy_local, "cap_policy", None)
+                if local_cap is not None:
+                    local_cap.close()
+            except Exception:
+                pass
             self._lock.release()
 
     @staticmethod
@@ -1321,6 +1640,13 @@ class Supervisor:
         except WorkerError as e:
             return self._error_envelope(tool, e.code, e.message)
         try:
+            if client == "local_admin":
+                if tool not in LOCAL_ADMIN_METHODS or principal != f"local:{self._uid}":
+                    raise WorkerError("FORBIDDEN", "local approval method or principal refused")
+                try:
+                    return self._handle_local_admin(tool, req.get("arguments", {}), principal)
+                except ContractMismatch as exc:
+                    raise WorkerError("APPROVAL_INVALID", "backend permission not verified") from exc
             if client == "viewer":
                 if tool not in ("viewer.snapshot", "viewer.tail",
                                 "viewer.requests"):
@@ -1361,6 +1687,8 @@ class Supervisor:
                                         "internal supervisor failure")
 
     def handle(self, tool, args, *, principal: str) -> dict:
+        if tool in LOCAL_ADMIN_METHODS:
+            return self._error_envelope(tool, "FORBIDDEN", "local administration only")
         if tool not in TOOL_VALIDATORS:
             return self._error_envelope(tool, "INVALID_ARGUMENT",
                                         f"unknown tool {tool!r}")
@@ -1416,6 +1744,22 @@ class Supervisor:
             "SELECT * FROM attempts WHERE job_id = ?"
             " ORDER BY ordinal DESC LIMIT 1", (job_id,)).fetchone()
 
+    def _session_api_permissions_enabled(self):
+        return getattr(self.backend, "session_api_permissions", False)
+
+    def _require_session_profile(self, profile):
+        if self._session_api_permissions_enabled() and profile != "develop":
+            raise WorkerError("FORBIDDEN", "session API ask mode requires profile=develop"
+                              " in an isolated worktree")
+
+    @property
+    def _uses_local_approval_policy(self):
+        return self.config.local_approval_enabled or self._session_api_permissions_enabled()
+
+    @property
+    def _mcp_approval_verified(self):
+        return self.config.approval_channel_verified and not self._uses_local_approval_policy
+
     def _pending_approvals(self, conn, job, attempt_id) -> list[dict]:
         rows = conn.execute(
             "SELECT * FROM approvals WHERE job_id = ? AND status = 'pending'"
@@ -1423,16 +1767,11 @@ class Supervisor:
         out = []
         now_epoch = self._time()
         for r in rows:
-            try:
-                exp_epoch = datetime.strptime(
-                    r["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
-                    tzinfo=timezone.utc).timestamp()
-            except ValueError:
-                exp_epoch = 0
+            exp_epoch = _expiry_epoch(r["expires_at"])
             if exp_epoch < now_epoch:
                 continue
             challenge = None
-            if self.config.approval_channel_verified:
+            if self._mcp_approval_verified:
                 chal_grant = ApprovalGrant(
                     approval_id=r["approval_id"], attempt_id=r["attempt_id"],
                     backend_request_id=r["backend_request_id"],
@@ -1453,7 +1792,7 @@ class Supervisor:
                 "challenge": challenge,
                 "expires_at": r["expires_at"],
                 "channel_status": "verified"
-                if self.config.approval_channel_verified else "unavailable"})
+                if self._mcp_approval_verified else "unavailable"})
         return out
 
     def _job_view_conn(self, conn, job_id: str, *, principal: str) -> dict:
@@ -1511,14 +1850,19 @@ class Supervisor:
         caps = dict(self.catalog.capabilities)
         caps.setdefault("launch", True)
         caps.setdefault("interrupt", True)
-        caps["approval_channel"] = self.config.approval_channel_verified
+        caps["approval_channel"] = self._mcp_approval_verified
         caps["develop_enforcement"] = \
             self.config.develop_enforcement_verified
+        caps["automatic_proposals"] = self.config.automatic_policy is not None
+        caps["automatic_shell_tests"] = False
+        develop_only = self.config.automatic_policy or self._session_api_permissions_enabled()
+        if develop_only:
+            caps["inspect"] = False
         data = {"engine": {"version": eng.get("version") or "unprobed",
                            "binary_sha256": eng.get("binary_sha256"),
                            "mapping_revision": eng.get("mapping_revision")},
                 "models": self.catalog.rows(),
-                "profiles": self.catalog.profiles,
+                "profiles": ["develop"] if develop_only else self.catalog.profiles,
                 "capabilities": caps,
                 "gate": self.catalog.gate}
         return self._envelope("worker_catalog", data=data)
@@ -1550,11 +1894,17 @@ class Supervisor:
             if pre_accept_check is not None:
                 pre_accept_check(conn)
             now = utc_now()
+            stored_payload = payload
+            if tool == "worker_approve" and "challenge" in payload:
+                stored_payload = dict(payload)
+                challenge = stored_payload.pop("challenge")
+                stored_payload["challenge_sha256"] = hashlib.sha256(
+                    challenge.encode("utf-8")).hexdigest()
             try:
                 self.store.insert_request(
                     conn, principal_id=principal, request_id=request_id,
                     tool=tool, payload_sha256=sha,
-                    normalized_json=canonical_json(payload),
+                    normalized_json=canonical_json(stored_payload),
                     job_id=job_id, attempt_id=attempt_id, phase="accepted",
                     receipt={"request_id": request_id, "job_id": job_id,
                              "attempt_id": attempt_id, "phase": "accepted",
@@ -1650,7 +2000,18 @@ class Supervisor:
     # ------------------------------------------------------------- tool: start
 
     def _tool_start(self, a, principal):
-        v = a
+        v = dict(a)
+        self._require_session_profile(v["profile"])
+        previous = self._request_row(principal, v["request_id"])
+        if previous is not None and previous["tool"] == "worker_start":
+            original = json.loads(previous["normalized_json"])
+            if original.get("automatic_policy"):
+                v["automatic_policy"] = original["automatic_policy"]
+        if previous is None and self.config.automatic_policy and v["profile"] != "develop":
+            raise WorkerError("FORBIDDEN", "automatic proposal mode supports develop only")
+        if previous is None and v["profile"] == "develop" and self.config.automatic_policy:
+            v["automatic_policy"] = self.config.automatic_policy
+            self._require_automatic_policy(v)
         model = v["model"]
         self.catalog.check(model)
         if v["profile"] == "develop" and \
@@ -1685,6 +2046,41 @@ class Supervisor:
         except DatabaseLockedError:
             raise WorkerError("INTERNAL", "database locked; safe-fail")
         job_id = receipt["job_id"]
+        # F2 policy wiring (M3 N1): the start request IS the user's
+        # explicit model choice for the new task — record it as the
+        # task approval (select() is the only selection means) and
+        # verify the dispatch against it. Replays never re-record
+        # (the first acceptance owns the approval); every dispatch
+        # still re-verifies. A refusal here fails the just-created
+        # job loudly — never a silent fallback to another model.
+        if not replayed:
+            try:
+                self.policy_select(job_id, model,
+                                   user_decision_ref=v["user_request_ref"],
+                                   decided_by=principal)
+            except WorkerError as e:
+                try:
+                    job = self._job_row(job_id)
+                    self._fail_job(job_id, job["version"], e.code,
+                                   e.message)
+                    self._request_complete(principal, v["request_id"])
+                except Exception:
+                    pass
+                return self._error_envelope(
+                    "worker_start", e.code, e.message,
+                    request_id=v["request_id"], details=e.details)
+        try:
+            self.policy_plan(job_id, requested_model=model)
+        except WorkerError as e:
+            try:
+                job = self._job_row(job_id)
+                self._fail_job(job_id, job["version"], e.code, e.message)
+                self._request_complete(principal, v["request_id"])
+            except Exception:
+                pass
+            return self._error_envelope(
+                "worker_start", e.code, e.message,
+                request_id=v["request_id"], details=e.details)
         if self.config.dispatch_enabled:
             # Arm on replays too: the runner's live-phase guard plus the
             # prepared->sending CAS keep dispatch exactly-once across a
@@ -1704,12 +2100,119 @@ class Supervisor:
         # The durable intent must be COMPLETE (N3 resume): context and
         # verification_commands belong to the frozen record so a resumed
         # dispatch runs exactly what the uninterrupted one would have.
-        return {k: v[k] for k in
+        payload = {k: v[k] for k in
                 ("user_request_ref", "goal", "workspace", "profile", "model",
                  "constraints", "done_when", "context",
                  "verification_commands")}
+        if v.get("automatic_policy"):
+            payload["automatic_policy"] = v["automatic_policy"]
+        return payload
+
+    def _require_automatic_policy(self, v):
+        from .automatic_policy import REVISION
+        if (v.get("automatic_policy") != REVISION
+                or self.config.automatic_policy != REVISION
+                or not callable(getattr(self.backend, "start_proposal", None))):
+            raise WorkerError("FORBIDDEN", "automatic policy unavailable or changed")
+        if v.get("verification_commands"):
+            raise WorkerError("FORBIDDEN", "bounded-proposal-v1 supports Python syntax"
+                              " checks only; verification_commands execute arbitrary code")
+
+    def _guard_policy_dispatch(self, v, repository):
+        """Recovery and direct runners must reject BEFORE any checkout/collection."""
+        self._require_session_profile(v.get("profile"))
+        if v.get("automatic_policy") or self.config.automatic_policy:
+            self._require_automatic_policy(v)
+        elif self._uses_local_approval_policy:
+            # Supervisor subprocesses would bypass the session's ask policy.
+            if v.get("verification_commands"):
+                raise WorkerError("FORBIDDEN", "verification_commands bypass session permissions")
+        else:
+            return
+        from .automatic_policy import require_safe_git, PolicyDenied
+        try:
+            require_safe_git(repository)
+        except PolicyDenied as exc:
+            raise WorkerError("FORBIDDEN", str(exc)) from exc
+
+    def _policy_audit(self, attempt_id, decision, detail):
+        from .automatic_policy import REVISION
+        with self._db_write:
+            self.store.conn.execute(
+                "INSERT INTO backend_events (attempt_id, attempt_seq, event_kind,"
+                " observed_at, payload_json) SELECT ?, COALESCE(MAX(attempt_seq),0)+1,"
+                " 'automatic_policy', ?, ? FROM backend_events WHERE attempt_id=?",
+                (attempt_id, utc_now(), json.dumps({"origin": "policy",
+                 "policy": REVISION, "decision": decision, "detail": detail}), attempt_id))
+
+    def _original_intent(self, job_id):
+        conn = self._read()
+        try:
+            row = conn.execute("SELECT normalized_json FROM requests WHERE job_id=?"
+                               " AND tool='worker_start' ORDER BY created_at LIMIT 1",
+                               (job_id,)).fetchone()
+        finally:
+            conn.close()
+        return json.loads(row[0]) if row else {}
+
+    def _policy_created_paths(self, job_id):
+        conn = self._read()
+        try:
+            rows = conn.execute(
+                "SELECT b.payload_json FROM backend_events b JOIN attempts a"
+                " ON a.attempt_id=b.attempt_id WHERE a.job_id=?"
+                " AND b.event_kind='automatic_policy' ORDER BY b.seq", (job_id,)).fetchall()
+        finally:
+            conn.close()
+        paths = []
+        for row in rows:
+            event = json.loads(row[0])
+            if event.get("origin") == "policy" and event.get("decision") == "applied":
+                paths.extend(event["detail"].get("paths", []))
+        return list(dict.fromkeys(paths))
+
+    def _require_private_worktree(self, job_id, cwd):
+        expected = os.path.join(os.path.realpath(self.config.pool_root), job_id, "local")
+        if cwd != expected or os.path.realpath(cwd) != expected or not os.path.isdir(cwd):
+            raise WorkerError("FORBIDDEN", "exact private worktree is required")
+
+    def _start_backend(self, v, *, job_id, attempt_id, model, cwd, prompt):
+        self._require_session_profile(v.get("profile"))
+        if not v.get("automatic_policy"):
+            if self.config.automatic_policy:
+                raise WorkerError("FORBIDDEN", "legacy develop intent cannot bypass policy")
+            if self._session_api_permissions_enabled():
+                self._require_private_worktree(job_id, cwd)
+            return self.backend.start(job_id=job_id, attempt_id=attempt_id,
+                                      model=model, cwd=cwd, prompt=prompt)
+        from .automatic_policy import snapshot, proposal_prompt, PolicyDenied, require_safe_git
+        import tempfile
+        self._require_automatic_policy(v)
+        # A missing followup worktree must never fall back to the input repository.
+        self._require_private_worktree(job_id, cwd)
+        try:
+            require_safe_git(cwd)
+            selected = v.get("context_files", [])
+            if selected:
+                selected = list(dict.fromkeys(selected + self._policy_created_paths(job_id)))
+            files = snapshot(cwd, selected)
+        except PolicyDenied as exc:
+            self._policy_audit(attempt_id, "deny", {"stage": "context"})
+            raise WorkerError("FORBIDDEN", str(exc)) from exc
+        v["proposal_files"] = files
+        # New empty, private directory; target repository configuration is never loaded.
+        # Existing host configuration/plugins remain explicitly trusted, not sandboxed.
+        neutral = tempfile.mkdtemp(prefix="proposal-", dir=self.config.run_dir)
+        self._policy_audit(attempt_id, "dispatch", {"workspace": cwd,
+                           "neutral_directory": neutral,
+                           "context": {p: f["sha256"] for p, f in files.items()},
+                           "model_tools": "deny_all"})
+        return self.backend.start_proposal(job_id=job_id, attempt_id=attempt_id,
+                                          model=model, cwd=neutral,
+                                          prompt=proposal_prompt(prompt, files))
 
     def _validate_repo_at_start(self, v, repo_path) -> None:
+        self._guard_policy_dispatch(v, repo_path)
         try:
             repo = ws.verify_repository(repo_path)
         except ws.WorkspaceError as e:
@@ -1843,12 +2346,24 @@ class Supervisor:
             "context": payload.get("context", ""),
             "verification_commands": list(
                 payload.get("verification_commands", [])),
+            "automatic_policy": payload.get("automatic_policy"),
         }
 
     def _cas(self, job_id, version, to_state, reason, **kw) -> int:
-        with self._db_write:
-            return self.store.transition_job(job_id, version, to_state,
-                                             reason, **kw)
+        with self._db_write, self.store.tx() as conn:
+            new_version = self.store._transition_job_conn(
+                conn, job_id, version, to_state, reason, **kw)
+            attempt_id = kw.get("attempt_id")
+            if to_state in ("cancel_requested", "cancelled", "failed", "needs_attention"):
+                _expire_pending_approvals(conn, job_id, attempt_id)
+            if to_state in ("needs_attention", "cancelled"):
+                phase = "ambiguous" if to_state == "needs_attention" else "completed"
+                conn.execute(
+                    "UPDATE requests SET phase = ?, updated_at = ? WHERE job_id = ?"
+                    " AND (? IS NULL OR attempt_id = ? OR attempt_id IS NULL)"
+                    " AND phase IN ('sending', 'acknowledged')",
+                    (phase, utc_now(), job_id, attempt_id, attempt_id))
+            return new_version
 
     def _run_attempt(self, principal, request_id, job_id, v) -> None:
         cancel_ev = threading.Event()
@@ -1871,6 +2386,7 @@ class Supervisor:
                 claimed = self.journal.claim_dispatch(principal, request_id)
             if not claimed:
                 return  # someone else won the CAS; never double-dispatch
+            self._guard_policy_dispatch(v, v["workspace"]["repository"])
             if v.get("base_sha"):
                 # persist the resolved baseline sha (source_ref string from
                 # intake) so drift between acceptance and dispatch is
@@ -1912,11 +2428,28 @@ class Supervisor:
                         "UPDATE jobs SET base_revision = ?, updated_at = ?"
                         " WHERE job_id = ?", (now_sha, utc_now(), job_id))
 
-            # model re-check at dispatch (no auto-switch, ever): the
-            # catalog AND the live backend must both still know the model
+            # F2 policy wiring (M3 N1): approved-only dispatch. The
+            # plan verifies the task approval (no approval, withdrawn
+            # or unavailable approval parks; a requested model
+            # different from the approved one is a HARD refusal that
+            # fails loudly). The live backend half still parks —
+            # never a fallback switch. Billing stays honest: the
+            # approval's billing_class (unknown never rendered free)
+            # is what the attempt already persists at intake.
             model = v["model"]
-            if not (self.catalog.available(model)
-                    and self.backend.available(model)):
+            try:
+                plan = self.policy_plan(job_id, requested_model=model)
+            except WorkerError as e:
+                if e.code == "MODEL_UNAVAILABLE" or \
+                        (e.details or {}).get("disposition") == \
+                        WAITING_MODEL_SELECTION:
+                    self._enter_model_selection(job_id, job["version"],
+                                                attempt_id, model)
+                else:
+                    self._fail_job(job_id, job["version"], e.code,
+                                   e.message)
+                return
+            if not self.backend.available(model):
                 self._enter_model_selection(job_id, job["version"],
                                             attempt_id, model)
                 return
@@ -1934,7 +2467,7 @@ class Supervisor:
 
             prompt = build_prompt(v)
             try:
-                run_obj = self.backend.start(job_id=job_id,
+                run_obj = self._start_backend(v, job_id=job_id,
                                              attempt_id=attempt_id,
                                              model=model,
                                              cwd=cwd or repo.path,
@@ -1965,6 +2498,19 @@ class Supervisor:
                     "UPDATE attempts SET session_id = ?, started_at = ?"
                     " WHERE attempt_id = ?",
                     (run_obj.session_id, utc_now(), attempt_id))
+            # F2 policy wiring (M3 N1): verify the effective model the
+            # backend actually runs against the approved plan. The
+            # persisted attempt row is the effective-model record; a
+            # mismatch (or an unreported model) is a HARD refusal —
+            # the run must not continue on it, so the job fails
+            # loudly instead of switching or parking.
+            try:
+                self.policy_verify_effective(
+                    plan, self._attempt_model(attempt_id))
+            except WorkerError as e:
+                self._fail_job(job_id, self._job_version(job_id),
+                               e.code, e.message)
+                return
             self._cas(job_id, self._job_version(job_id),
                       "running", "session_started", attempt_id=attempt_id)
             self._update_attempt_state(attempt_id, "running")
@@ -2021,6 +2567,7 @@ class Supervisor:
     # runner helpers ------------------------------------------------------
 
     def _prepare_worktree(self, job_id, attempt_id, repo, v):
+        self._guard_policy_dispatch(v, repo.path)
         base_sha = v["base_sha"]
         canonical = os.path.realpath(repo.path)
         with self._db_write:
@@ -2040,6 +2587,16 @@ class Supervisor:
                     include_existing_changes=True,
                     context_files=tuple(v["context_files"])))
             ws.apply_inputs(handle, snapshot)
+        # F1 (F0-5): persist the dispatched worktree on the attempt row so
+        # the job view transitions null -> path (MCP.md anticipates
+        # non-null post-worktree) and followups can re-resolve it. The
+        # lease table stays the concurrency arbiter; this row is the
+        # readable pointer. Develop-only caller: inspect never lands here.
+        with self._db_write:
+            self.store.conn.execute(
+                "UPDATE attempts SET workspace_path = ?"
+                " WHERE attempt_id = ?",
+                (handle.canonical_path, attempt_id))
         return handle.canonical_path, (canonical, token), handle
 
     def _await_run(self, job_id, attempt_id, run_obj, cancel_ev):
@@ -2055,9 +2612,16 @@ class Supervisor:
             job_state = self._read_job_state(job_id)
             if job_state in ("cancel_requested",):
                 return self._execute_cancel(job_id, attempt_id, run_obj)
+            if job_state == "needs_attention":
+                return None
             if job_state == "waiting_approval":
                 decision = self._await_approval(job_id, attempt_id)
                 if decision == "cancel":
+                    return self._execute_cancel(job_id, attempt_id, run_obj)
+                if decision == "ambiguous":
+                    return None  # reply outcome unknown; never resume the run
+                if decision == "denied":
+                    self._deny_safe_stop(job_id, attempt_id)
                     return self._execute_cancel(job_id, attempt_id, run_obj)
                 if decision == "expired":
                     self._cas(job_id,
@@ -2069,18 +2633,36 @@ class Supervisor:
                                                " backend pending state"
                                                " must be re-checked")
                     return None
-                # decided; worker_approve already moved the job back to
-                # running — fall through to keep observing the run.
-                if self._read_job_state(job_id) == "waiting_approval":
-                    self._cas(job_id,
-                              self._job_version(job_id),
-                              "running", "approval_resolved",
-                              attempt_id=attempt_id)
-            outcome = self.backend.wait(
-                run_obj, cancel=cancel_ev,
-                deadline_s=self.config.wait_poll_s,
-                on_permission=lambda pr: self._on_permission(
-                    job_id, attempt_id, pr))
+                # The committed decision can become visible before the approver's CAS.
+                state_after = self._read_job_state(job_id)
+                if state_after == "waiting_approval":
+                    try:
+                        self._cas(job_id, self._job_version(job_id),
+                                  "running", "approval_resolved", attempt_id=attempt_id)
+                    except (CasConflictError, InvariantFailureError):
+                        state_after = self._read_job_state(job_id)
+                        if state_after == "running":
+                            continue
+                        if (state_after not in ("cancel_requested", "needs_attention")
+                                and state_after not in TERMINAL_JOB_STATES):
+                            raise
+                if state_after == "cancel_requested":
+                    return self._execute_cancel(job_id, attempt_id, run_obj)
+                if state_after == "needs_attention" or state_after in TERMINAL_JOB_STATES:
+                    return None
+            try:
+                outcome = self.backend.wait(
+                    run_obj, cancel=cancel_ev,
+                    deadline_s=self.config.wait_poll_s,
+                    on_permission=lambda pr: self._on_permission(
+                        job_id, attempt_id, pr))
+            except ContractMismatch as exc:
+                if not self._session_api_permissions_enabled():
+                    raise
+                # An uncertain prompt or malformed poll does not prove the session stopped.
+                self._needs_attention(job_id, self._job_version(job_id),
+                                      f"CONTRACT_MISMATCH: {exc}", attempt_id)
+                return None
             if outcome is not None:
                 if outcome.model_unavailable:
                     self._enter_model_selection(
@@ -2152,6 +2734,7 @@ class Supervisor:
             self._cas(job_id, version, "failed", reason,
                       attempt_id=att["attempt_id"] if att else None)
             if att is not None:
+                self._release_session(att["session_id"])
                 self._update_attempt_state(att["attempt_id"], "failed")
         except (CasConflictError, InvariantFailureError):
             job = self._job_row(job_id)
@@ -2185,8 +2768,14 @@ class Supervisor:
                                    " user select_model decision (no"
                                    " auto-switch)")
 
+    def _release_session(self, session_id):
+        release = getattr(self.backend, "release_session", None)
+        if release and session_id:
+            release(session_id)
+
     def _execute_cancel(self, job_id, attempt_id, run_obj):
         res: CancelResult = self.backend.cancel(run_obj)
+        self._release_session(run_obj.session_id)
         job = self._job_row(job_id)
         if res.confirmed:
             self._attempt_close(attempt_id, "cancelled")
@@ -2201,15 +2790,20 @@ class Supervisor:
         return None
 
     def _release_lease_for(self, job_id) -> None:
+        # A develop dispatch holds TWO workspaces rows (repo-path arbiter
+        # via acquire_workspace_lease + worktree-path row via the sink), so
+        # release ALL of them — releasing only the first row left a stale
+        # held row behind after every develop run (F1 residual). Inspect
+        # jobs never hold leases, so this stays a no-op for inspect.
         conn = self._read()
         try:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT canonical_path, fencing_token FROM workspaces"
                 " WHERE job_id = ? AND lease_state = 'held'",
-                (job_id,)).fetchone()
+                (job_id,)).fetchall()
         finally:
             conn.close()
-        if row is not None:
+        for row in rows or []:
             try:
                 with self._db_write:
                     self.store.release_workspace_lease(
@@ -2217,42 +2811,74 @@ class Supervisor:
             except (NotFoundError, Exception):
                 pass
 
+    def _next_result_revision(self, job_id) -> int:
+        # Partial evidence reserves its revision even if the job never published it.
+        conn = self._read()
+        try:
+            job_rev, art_rev = conn.execute(
+                "SELECT result_revision, (SELECT MAX(result_revision)"
+                " FROM artifacts WHERE job_id = jobs.job_id)"
+                " FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return max(int(job_rev or 0), int(art_rev or 0)) + 1
+        finally:
+            conn.close()
+
     def _finish_completed(self, job_id, attempt_id, run_obj, v, outcome,
                           handle):
+        self._release_session(run_obj.session_id)
+        if v.get("automatic_policy"):
+            from .automatic_policy import apply_proposal, PolicyDenied
+            try:
+                self._require_automatic_policy(v)
+                summary, syntax_checks = apply_proposal(
+                    handle.canonical_path, outcome.answer_text, v["proposal_files"],
+                    lambda decision, detail: self._policy_audit(
+                        attempt_id, decision, detail))
+                outcome.answer_text = summary
+                outcome.reason = "bounded proposal applied; syntax checks only"
+                v["syntax_checks"] = syntax_checks
+            except (PolicyDenied, WorkerError):
+                self._fail_job(job_id, self._job_version(job_id),
+                               "FORBIDDEN", "proposal refused; inspect policy audit")
+                self._release_lease_for(job_id)
+                return
         job = self._job_row(job_id)
-        self._cas(job_id, job["version"], "collecting", "verdict_completed",
-                  attempt_id=attempt_id)
+        collecting_version = self._cas(
+            job_id, job["version"], "collecting", "verdict_completed",
+            attempt_id=attempt_id)
         checks = self._run_checks(job_id, attempt_id, v, handle)
-        revision = 1
+        revision = self._next_result_revision(job_id)
         evidence_ok = True
         try:
             self._write_result_artifacts(job_id, attempt_id, revision, v,
                                          outcome, handle, checks)
         except (WorkerError, art.ArtifactError):
             evidence_ok = False
+        if not evidence_ok:
+            self._needs_attention(job_id, self._job_row(job_id)["version"],
+                                  "EVIDENCE_INCOMPLETE: result artifacts"
+                                  " could not be persisted", attempt_id)
+            return
         verification = "passed"
         if any(c["verdict"] == "failed" for c in checks):
             verification = "failed"
         elif checks and any(c["verdict"] == "unknown" for c in checks):
             verification = "partial"
         with self._db_write:
-            self.store.conn.execute(
-                "UPDATE jobs SET verification_status = ?, result_revision = ?,"
-                " updated_at = ? WHERE job_id = ?",
-                (verification, revision, utc_now(), job_id))
-        if not evidence_ok:
-            job = self._job_row(job_id)
-            self._needs_attention(job_id, job["version"],
-                                  "EVIDENCE_INCOMPLETE: result artifacts"
-                                  " could not be persisted", attempt_id)
-            return
-        job = self._job_row(job_id)
-        self._cas(job_id, job["version"], "completed", "result_committed",
-                  attempt_id=attempt_id)
+            with self.store.tx() as conn:
+                self.store.exec(
+                    conn,
+                    "UPDATE jobs SET verification_status = ?, result_revision = ?,"
+                    " updated_at = ? WHERE job_id = ? AND version = ?",
+                    (verification, revision, utc_now(), job_id, collecting_version))
+                self.store._transition_job_conn(
+                    conn, job_id, collecting_version, "completed",
+                    "result_committed", attempt_id=attempt_id)
         self._attempt_close(attempt_id, "completed")
         self._release_lease_for(job_id)
 
     def _finish_failed(self, job_id, attempt_id, outcome, reason) -> None:
+        self._release_session(outcome.session_id)
         job = self._job_row(job_id)
         self._attempt_close(attempt_id, "failed")
         self._cas(job_id, job["version"], "failed", reason,
@@ -2261,6 +2887,9 @@ class Supervisor:
 
     def _run_checks(self, job_id, attempt_id, v, handle) -> list[dict]:
         checks = []
+        if v.get("automatic_policy") or self.config.automatic_policy:
+            self._require_automatic_policy(v)
+            return checks  # syntax checks were performed before applying proposals
         if v["profile"] != "develop" or not v["verification_commands"]:
             return checks
         cwd, env = ws.exec_plan(handle) if handle is not None \
@@ -2322,12 +2951,41 @@ class Supervisor:
                 relative_path="content/stdout.raw")
             self._export_text(job_id, attempt_id, revision,
                               "summary/summary.txt", summary_text)
-            changes = {"changes": [], "snapshot_sha256": None}
+            if v.get("automatic_policy"):
+                self._export_text(job_id, attempt_id, revision,
+                                  "checks/automatic-policy.json", json.dumps({
+                                      "policy": v["automatic_policy"],
+                                      "origin": "policy", "shell_tests": "unsupported",
+                                      "checks": v.get("syntax_checks", [])}))
+            # F1: the changes section reader serves payload["changes"], so
+            # the export is the JSON-safe projection — never the raw
+            # collect() dict (its tracked_patch is bytes and crashed every
+            # develop completion at base with an INTERNAL fail). The patch
+            # bytes are preserved as their own artifact (private + masked
+            # export, T12 precedent) so a reviewer can still apply them.
+            changes_doc = {"changes": [], "snapshot_sha256": None}
             if handle is not None:
-                changes = handle.collect()
+                self._guard_policy_dispatch(v, handle.canonical_path)
+                collected = handle.collect()
+                patch = collected.get("tracked_patch") or b""
+                priv_patch = self._artifact_store.save_private(
+                    job_id=job_id, attempt_id=attempt_id,
+                    result_revision=revision, section="changes",
+                    relative_path="changes/tracked.patch",
+                    data=patch, media_type="text/x-git-patch",
+                    applyable=1, source_sha256=None)
+                self._artifact_store.export_masked(
+                    private=priv_patch, job_id=job_id,
+                    attempt_id=attempt_id, result_revision=revision,
+                    relative_path="changes/tracked.patch")
+                changes_doc = {
+                    "changes": collected.get("entries", []),
+                    "snapshot_sha256":
+                        collected.get("source_snapshot_sha256")}
             self._export_text(
                 job_id, attempt_id, revision, "changes/changes.json",
-                json.dumps(changes, ensure_ascii=False, sort_keys=True))
+                json.dumps(changes_doc, ensure_ascii=False,
+                           sort_keys=True))
             for c in checks:
                 if c.get("output"):
                     self._export_text(
@@ -2348,50 +3006,126 @@ class Supervisor:
             private=priv, job_id=job_id, attempt_id=attempt_id,
             result_revision=revision, relative_path=rel_path)
 
-    def _export_row(self, conn, job_id, revision, export_rel):
-        return conn.execute(
-            "SELECT * FROM artifacts WHERE job_id = ? AND result_revision"
-            " = ? AND visibility = 'export' AND relative_path = ?",
-            (job_id, revision, "export/" + export_rel)).fetchone()
+    def _result_attempt_id(self, conn, job_id, revision) -> str | None:
+        # Legacy attempts shared a revision and wrote stdout before the summary.
+        sql = ("SELECT attempt_id FROM artifacts WHERE job_id = ?"
+               " AND result_revision = ? AND visibility = 'export'")
+        newest = " ORDER BY rowid DESC LIMIT 1"
+        row = conn.execute(
+            sql + " AND relative_path = 'export/summary/summary.txt'" + newest,
+            (job_id, revision)).fetchone()
+        if row is None:
+            row = conn.execute(sql + newest, (job_id, revision)).fetchone()
+        return row["attempt_id"] if row else None
+
+    def _export_row(self, conn, job_id, revision, export_rel, attempt_id=None):
+        sql = ("SELECT * FROM artifacts WHERE job_id = ? AND result_revision"
+               " = ? AND visibility = 'export' AND relative_path = ?")
+        params = (job_id, revision, "export/" + export_rel)
+        if attempt_id is not None:
+            sql += " AND attempt_id = ?"
+            params += (attempt_id,)
+        return conn.execute(sql + " ORDER BY rowid DESC LIMIT 1", params).fetchone()
 
     # ----------------------------------------------------------- permission
 
     def _on_permission(self, job_id, attempt_id, request: dict) -> bool:
         """Backend permission hook. Issues an approval row per §7 and
         parks the job in waiting_approval. Returns nothing meaningful to
-        the backend; the reply is only sent through worker_approve."""
+        the backend; the reply is only sent through worker_approve.
+
+        F2 policy wiring (M3 N2): when the request names registered
+        capability ids (see _capability_triples), each is decided
+        through capability_check FIRST — default-deny, least-
+        privilege intersection, revocation enforced, every outcome
+        audited append-only. A refusal denies the backend permission
+        WITHOUT parking and WITHOUT writing the §7 approvals ledger
+        (there is no user decision pending, only a refusal needing a
+        fresh grant(); a denied ledger row would confuse
+        _await_approval for later permissions on the same attempt).
+        Requests naming no capability ids keep the
+        existing approval path verbatim.
+
+        Fail-closed: an unverified channel still parks (never auto-grants,
+        never auto-replies); the challenge value itself is derived, never
+        stored or logged (§7 — only its sha256 lands in the row)."""
+        if self._session_api_permissions_enabled():
+            self._require_session_profile(self._job_row(job_id)["profile"])
+        if self._original_intent(job_id).get("automatic_policy"):
+            self._policy_audit(attempt_id, "deny", {"stage": "unexpected_permission"})
+            raise WorkerError("FORBIDDEN", "proposal mode forbids all model tools")
+        for kind, rid, via in self._capability_triples(request):
+            try:
+                self.capability_check(job_id, kind, rid, via=via)
+            except WorkerError as e:
+                self._deny_capability(job_id, attempt_id, request, e)
+                return False
         approval_id = new_id("apr")
-        scope = request.get("patterns") or request.get("scope") or {}
+        principal = f"local:{self._uid}"
+        scope = None
+        if not self._uses_local_approval_policy:
+            scope = request.get("patterns")
+            if scope is None:
+                scope = request.get("scope")
+        if scope is None:
+            # Observed backend permission shape carries action/resources/
+            # save — the same projection scope_sha256 binds, so the
+            # displayed scope and the approved hash always agree.
+            scope = {"action": request.get("action"),
+                     "resources": sorted(request.get("resources") or []),
+                     "save": sorted(request.get("save") or [])}
         scope_json = json.dumps(scope, sort_keys=True, ensure_ascii=False)
-        from .events import scope_sha256
         sha = scope_sha256(request)
-        expires = _rfc3339(self._time() + APPROVAL_TTL_S)
-        with self._db_write:
-            self.store.conn.execute(
-                "INSERT INTO approvals (approval_id, job_id, attempt_id,"
-                " principal_id, backend_request_id, generation, session_id,"
-                " action, scope_json, scope_sha256, challenge_sha256, status,"
-                " created_at, expires_at) VALUES (?,?,?,?,?,1,?,?,?,?,?,"
-                "'pending',?,?)",
-                (approval_id, job_id, attempt_id, f"local:{self._uid}",
-                 request.get("id", request.get("requestID", "")),
-                 request.get("sessionID", ""),
-                 request.get("action", request.get("title", "action"))[:256],
-                 scope_json, sha, sha, utc_now(), expires))
+        backend_request_id = request.get("id", request.get("requestID", ""))
+        session_id = request.get("sessionID", "")
         try:
-            job = self._job_row(job_id)
-            self._cas(job_id, job["version"], "waiting_approval",
-                      "permission_requested", attempt_id=attempt_id)
+            with self._db_write, self.store.tx() as conn:
+                job = self.store.get_job(job_id)
+                self.store._transition_job_conn(
+                    conn, job_id, job["version"], "waiting_approval",
+                    "permission_requested", attempt_id=attempt_id)
+                self._insert_approval(conn, approval_id, job_id, attempt_id,
+                                      principal, backend_request_id, 1, session_id,
+                                      request.get("action", request.get("title", "action"))[:256],
+                                      scope_json, sha)
         except (CasConflictError, InvariantFailureError):
-            pass
+            return False
+
+    def _insert_approval(self, conn, approval_id, job_id, attempt_id, principal,
+                         backend_request_id, generation, session_id, action, scope_json, sha):
+        # Truncate to whole seconds FIRST so the stored expires_at and the
+        # canonical challenge payload (rebuilt from the row at display and
+        # approve time) carry the identical epoch float.
+        expires_epoch = float(int(self._time() + APPROVAL_TTL_S))
+        expires = _rfc3339(expires_epoch)
+        issued = ApprovalGrant(
+            approval_id=approval_id, attempt_id=attempt_id,
+            backend_request_id=backend_request_id, principal=principal,
+            scope_sha256=sha, generation=generation, expires_at=expires_epoch,
+            channel_verified=True, decision="once", challenge=None)
+        challenge_sha = hashlib.sha256(
+            compute_challenge(self._approval_key, issued).encode(
+                "utf-8")).hexdigest()
+        conn.execute(
+            "INSERT INTO approvals (approval_id, job_id, attempt_id,"
+            " principal_id, backend_request_id, generation, session_id,"
+            " action, scope_json, scope_sha256, challenge_sha256, status,"
+            " created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)",
+            (approval_id, job_id, attempt_id, principal, backend_request_id,
+             generation, session_id, action, scope_json, sha, challenge_sha, utc_now(), expires))
+        return expires
 
     def _await_approval(self, job_id, attempt_id) -> str:
+        # Only the LATEST approval row for this attempt decides: an older
+        # decided row must never resolve (or poison) a newer pending
+        # permission on the same attempt.
         while True:
             conn = self._read()
             try:
                 rows = conn.execute(
-                    "SELECT status, expires_at FROM approvals WHERE"
-                    " job_id = ? AND attempt_id = ? ORDER BY created_at",
+                    "SELECT approval_id, status, expires_at FROM approvals WHERE"
+                    " job_id = ? AND attempt_id = ? ORDER BY created_at DESC,"
+                    " rowid DESC LIMIT 1",
                     (job_id, attempt_id)).fetchall()
                 job_state = conn.execute(
                     "SELECT state FROM jobs WHERE job_id = ?",
@@ -2400,19 +3134,23 @@ class Supervisor:
                 conn.close()
             if job_state is None or job_state["state"] == "cancel_requested":
                 return "cancel"
-            statuses = {r["status"] for r in rows}
-            if statuses & {"approved", "denied"}:
+            if job_state["state"] in ("needs_attention", "cancelled", "failed", "completed"):
+                return "ambiguous"
+            if not rows:
+                time.sleep(APPROVAL_POLL_S)
+                continue
+            if rows[0]["status"] == "denied":
+                return "denied"
+            if rows[0]["status"] == "approved":
                 return "decided"
-            exps = []
-            for r in rows:
-                try:
-                    exps.append(datetime.strptime(
-                        r["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
-                        tzinfo=timezone.utc).timestamp())
-                except ValueError:
-                    exps.append(0)
-            if exps and all(e < self._time() for e in exps):
-                return "expired"
+            exp = _expiry_epoch(rows[0]["expires_at"])
+            if exp < self._time() and rows[0]["status"] == "pending":
+                # A concurrent renewal or reply may already own this generation.
+                with self._db_write:
+                    if self.store.conn.execute(
+                            "UPDATE approvals SET status='expired' WHERE approval_id=?"
+                            " AND status='pending'", (rows[0]["approval_id"],)).rowcount:
+                        return "expired"
             time.sleep(APPROVAL_POLL_S)
 
     # ------------------------------------------------------------- tool: status
@@ -2543,6 +3281,7 @@ class Supervisor:
                     "no committed result snapshot yet; check"
                     " worker_status/worker_wait")
             revision = job["result_revision"]
+            result_attempt_id = self._result_attempt_id(conn, a["job_id"], revision)
             att = self._latest_attempt(conn, a["job_id"])
             if a.get("attempt_id") and a["attempt_id"] != att["attempt_id"]:
                 raise WorkerError("STALE_RESULT",
@@ -2570,7 +3309,8 @@ class Supervisor:
             items, next_cursor, truncated = [], None, False
             if section == "summary":
                 row = self._export_row(conn, a["job_id"], revision,
-                                       "summary/summary.txt")
+                                       "summary/summary.txt",
+                                       attempt_id=result_attempt_id)
                 if row is None:
                     raise WorkerError("EVIDENCE_INCOMPLETE",
                                       "summary evidence is missing")
@@ -2599,7 +3339,8 @@ class Supervisor:
                     if len(rows) > offset + a["limit"] else None
             elif section == "changes":
                 row = self._export_row(conn, a["job_id"], revision,
-                                       "changes/changes.json")
+                                       "changes/changes.json",
+                                       attempt_id=result_attempt_id)
                 if row is None:
                     raise WorkerError("EVIDENCE_INCOMPLETE",
                                       "changes evidence is missing")
@@ -2618,12 +3359,15 @@ class Supervisor:
                 truncated = bool(payload.get("truncated", False)) \
                     if isinstance(payload, dict) else False
             elif section == "artifacts":
+                sql = ("SELECT * FROM artifacts WHERE job_id = ?"
+                       " AND result_revision = ? AND visibility = 'export'")
+                params = (a["job_id"], revision)
+                if result_attempt_id is not None:
+                    sql += " AND attempt_id = ?"
+                    params += (result_attempt_id,)
                 rows = conn.execute(
-                    "SELECT * FROM artifacts WHERE job_id = ?"
-                    " AND result_revision = ? AND visibility = 'export'"
-                    " ORDER BY artifact_id LIMIT ? OFFSET ?",
-                    (a["job_id"], revision, a["limit"] + 1,
-                     offset)).fetchall()
+                    sql + " ORDER BY artifact_id LIMIT ? OFFSET ?",
+                    params + (a["limit"] + 1, offset)).fetchall()
                 page = rows[:a["limit"]]
                 for r in page:
                     items.append({
@@ -2643,7 +3387,9 @@ class Supervisor:
                     (a["artifact_id"],)).fetchone()
                 if row is None or row["job_id"] != a["job_id"] \
                         or row["visibility"] != "export" \
-                        or row["result_revision"] != revision:
+                        or row["result_revision"] != revision \
+                        or (result_attempt_id is not None
+                            and row["attempt_id"] != result_attempt_id):
                     raise WorkerError("NOT_FOUND", "artifact not found")
                 blob = self._read_export_bytes(row)
                 total = len(blob)
@@ -2728,6 +3474,29 @@ class Supervisor:
         return os.path.join(self.config.artifacts_dir, "export",
                             row["attempt_id"], row["relative_path"])
 
+    @staticmethod
+    def _followup_replay_sha(a: dict) -> str:
+        """Replay identity for the tool-layer followup pre-check (F1/F0-1).
+
+        followup_intake and _select_model_intake journal the SMALL payload
+        {user_request_ref, mode, message[, model, user_decision_ref]}; the
+        validated tool args additionally carry routing fields (request_id,
+        job_id, expected_attempt_id[, delivery]) that are NOT part of the
+        journaled payload. Hashing the full args here made EVERY identical
+        replay look like a conflict. Fix the TOOL side and keep the journal
+        shape (crash resume reads payload.message/mode directly, so the
+        journal side must not change). Delivery-mode rows are journaled via
+        _request_intake_simple with the FULL args — compare those verbatim.
+        """
+        if a.get("delivery") is not None:
+            return payload_sha256(canonical_json(a))
+        payload = {"user_request_ref": a["user_request_ref"],
+                   "mode": a["mode"], "message": a["message"]}
+        if a["mode"] == "select_model":
+            payload["model"] = a["model"]
+            payload["user_decision_ref"] = a["user_decision_ref"]
+        return payload_sha256(canonical_json(payload))
+
     # ---------------------------------------------------------- tool: followup
 
     def _tool_followup(self, a, principal):
@@ -2747,8 +3516,8 @@ class Supervisor:
         existing = self._request_row(principal, a["request_id"])
         if existing is not None:
             if existing["tool"] != "worker_followup" \
-                    or existing["payload_sha256"] != payload_sha256(
-                        canonical_json(a)):
+                    or existing["payload_sha256"] != \
+                    self._followup_replay_sha(a):
                 raise WorkerError(
                     "IDEMPOTENCY_CONFLICT",
                     "request_id already accepted with a different payload")
@@ -2757,11 +3526,21 @@ class Supervisor:
                                   request_id=a["request_id"], replayed=True,
                                   data={"job": view})
 
+        self._require_session_profile(job["profile"])
         if a["expected_attempt_id"] != job["active_attempt_id"]:
             raise WorkerError("STALE_ATTEMPT",
                               "expected_attempt_id is not the job's"
                               " current attempt")
         self._check_no_ambiguous(a["job_id"])
+
+        original = self._original_intent(a["job_id"])
+        if original.get("automatic_policy"):
+            self._require_automatic_policy(original)
+            if a.get("delivery") is not None:
+                raise WorkerError("FORBIDDEN", "proposal policy requires a fresh bounded"
+                                  " attempt; busy steer/queue delivery is unsupported")
+        elif self.config.automatic_policy:
+            raise WorkerError("FORBIDDEN", "legacy develop job requires a new policy start")
 
         if a.get("delivery") is not None:
             return self._followup_busy_delivery(job, a, principal)
@@ -2799,6 +3578,10 @@ class Supervisor:
                         "BACKEND_UNAVAILABLE" if r in ("missing", "unknown")
                         else "JOB_BUSY",
                         f"backend idle not confirmed ({r})")
+            # F2 policy wiring (M3 N1): continue keeps the user's model
+            # — re-verify the task approval at this decision point. A
+            # withdrawn approval refuses here (never a silent switch).
+            self.policy_plan(a["job_id"])
         elif mode == "retry":
             if state == "waiting_model_selection":
                 raise WorkerError(
@@ -2807,6 +3590,9 @@ class Supervisor:
             if state != "failed":
                 raise WorkerError("JOB_BUSY", "retry requires a failed job")
             self._baseline_or_changed(a["job_id"])
+            # F2 policy wiring (M3 N1): retry keeps the user's model —
+            # re-verify the task approval at this decision point.
+            self.policy_plan(a["job_id"])
         elif mode == "select_model":
             if state != "waiting_model_selection":
                 reason = ("waiting_approval is not a model-switch means"
@@ -2819,6 +3605,16 @@ class Supervisor:
                 raise WorkerError("MODEL_UNAVAILABLE",
                                   "selected model is not currently"
                                   " available on the backend")
+            # F2 policy wiring (M3 N1): a switch is legal ONLY through
+            # select() with a fresh user decision — record it as the
+            # task's new approval, then verify the dispatch. A refused
+            # selection leaves the parked approval untouched (the job
+            # still waits for a valid user decision).
+            self.policy_select(a["job_id"], a["model"],
+                               user_decision_ref=a["user_decision_ref"],
+                               decided_by=principal)
+            self.policy_plan(a["job_id"],
+                             requested_model=a["model"])
             self._select_model_decisions[a["job_id"]] = {
                 "model": a["model"],
                 "user_decision_ref": a["user_decision_ref"],
@@ -3098,22 +3894,58 @@ class Supervisor:
                 claimed = self.journal.claim_dispatch(principal, request_id)
             if not claimed:
                 return
+            original = self._original_intent(job_id)
+            v = self._v_from_normalized(original, request_id)
+            self._guard_policy_dispatch(v, v["workspace"].get("repository"))
             with self._sig:
                 self._current_job_id = job_id
             job = self._job_row(job_id)
+            self._require_session_profile(job["profile"])
             model = payload.get("model") or job["requested_model"]
-            if not (self.catalog.available(model)
-                    and self.backend.available(model)):
+            # F2 policy wiring (M3 N1): approved-only dispatch, same
+            # authority as the start path (intake already verified,
+            # this re-verifies at dispatch — no auto-switch, ever).
+            try:
+                self.policy_plan(job_id, requested_model=model)
+            except WorkerError as e:
+                if e.code == "MODEL_UNAVAILABLE" or \
+                        (e.details or {}).get("disposition") == \
+                        WAITING_MODEL_SELECTION:
+                    self._enter_model_selection(job_id, job["version"],
+                                                attempt_id, model)
+                else:
+                    self._fail_job(job_id, job["version"], e.code,
+                                   e.message)
+                return
+            if not self.backend.available(model):
                 self._enter_model_selection(job_id, job["version"],
                                             attempt_id, model)
                 return
             self._update_attempt_state(attempt_id, "starting")
             with self._db_write:
                 self.journal.mark_acknowledged(principal, request_id)
+            cwd = self._followup_cwd(job_id, attempt_id, job)
+            handle = None
+            api_develop = self._session_api_permissions_enabled()
+            if v.get("automatic_policy"):
+                self._require_automatic_policy(v)
+                if not cwd:
+                    raise WorkerError("FORBIDDEN", "proposal worktree missing")
+            elif api_develop:
+                self._require_private_worktree(job_id, cwd)
+            if v.get("automatic_policy") or api_develop:
+                self._guard_policy_dispatch(v, cwd)
+                repo = ws.verify_repository(job["repository_path"])
+                sink = ws.SqliteLeaseSink(self.store.conn)
+                handle = ws.WorkspaceHandle(
+                    repo=repo, base_sha=job["base_revision"], job_id=job_id,
+                    attempt_id=attempt_id, executor_id="local", canonical_path=cwd,
+                    lease_row={}, sink=sink)
+                handle.baseline_manifest, handle.baseline_sha = art.tree_manifest(cwd)
             try:
-                run_obj = self.backend.start(
+                run_obj = self._start_backend(v,
                     job_id=job_id, attempt_id=attempt_id, model=model,
-                    cwd=self._attempt_cwd(attempt_id) or job["repository_path"],
+                    cwd=cwd or job["repository_path"],
                     prompt=payload.get("message", ""))
             except ModelUnavailableError:
                 self._enter_model_selection(job_id,
@@ -3140,7 +3972,8 @@ class Supervisor:
             outcome = self._await_run(job_id, attempt_id, run_obj, cancel_ev)
             if outcome is None:
                 return
-            v = {"goal": job["goal"], "profile": job["profile"],
+            if not v.get("automatic_policy"):
+                v = {"goal": job["goal"], "profile": job["profile"],
                  "verification_commands": [], "model": model,
                  "context_files": [], "include_existing_changes": False,
                  "committed_only": False, "workspace": {},
@@ -3148,11 +3981,13 @@ class Supervisor:
                  "user_request_ref": payload.get("user_request_ref", "")}
             if outcome.verdict == VERDICT_COMPLETED:
                 self._finish_completed(job_id, attempt_id, run_obj, v,
-                                       outcome, None)
+                                       outcome, handle)
             else:
                 self._finish_failed(job_id, attempt_id, outcome,
                                     "RUN_FAILED")
             self._request_complete(principal, request_id)
+        except WorkerError as exc:
+            self._fail_job(job_id, self._job_version(job_id), exc.code, exc.message)
         except Exception:
             self._log.exception("followup runner failure")
             try:
@@ -3181,6 +4016,50 @@ class Supervisor:
         finally:
             conn.close()
         return row["workspace_path"] if row else None
+
+    def _followup_cwd(self, job_id, attempt_id, job) -> str | None:
+        """F1 (F0-5): a followup reuses the job's prior worktree instead of
+        the repo root. The new attempt inherits the latest persisted
+        workspace_path (so the job view and chained followups resolve it
+        too) and the repo-path writer lease is re-held for this attempt —
+        the existing finish/cancel paths release it. Returns None when the
+        job never had a worktree (inspect: byte-identical fallback) or the
+        directory is gone (caller falls back to the repo root)."""
+        own = self._attempt_cwd(attempt_id)
+        if own and os.path.isdir(own):
+            return own
+        if job["profile"] != "develop":
+            return None
+        conn = self._read()
+        try:
+            row = conn.execute(
+                "SELECT workspace_path FROM attempts WHERE job_id = ?"
+                " AND workspace_path IS NOT NULL"
+                " ORDER BY ordinal DESC LIMIT 1", (job_id,)).fetchone()
+        finally:
+            conn.close()
+        path = row["workspace_path"] if row else None
+        if not path or not os.path.isdir(path):
+            return None
+        try:
+            repo = ws.verify_repository(job["repository_path"])
+        except ws.WorkspaceError:
+            return None
+        # Fail-closed like the start path: without the re-held writer
+        # lease the followup must not run in the worktree — a lease error
+        # propagates and fails the job instead of silently writing to the
+        # repo root while another writer may be active.
+        with self._db_write:
+            self.store.acquire_workspace_lease(
+                canonical_path=os.path.realpath(repo.path),
+                job_id=job_id, attempt_id=attempt_id,
+                executor_id="local", git_common_dir=repo.common_dir,
+                base_revision=job["base_revision"] or repo.head_sha,
+                owner_pid=os.getpid())
+            self.store.conn.execute(
+                "UPDATE attempts SET workspace_path = ?"
+                " WHERE attempt_id = ?", (path, attempt_id))
+        return path
 
     # ------------------------------------------------------------- tool: cancel
 
@@ -3233,6 +4112,7 @@ class Supervisor:
             # stop the backend (§8 exact-attempt), with a reconcile proof
             # (state.py: needs_attention cannot auto-dispatch).
             self._cancel_needs_attention(job, a, principal)
+            self._request_complete(principal, a["request_id"])
             return self._envelope("worker_cancel",
                                   request_id=a["request_id"],
                                   data={"job": self._read_job_view(
@@ -3363,7 +4243,107 @@ class Supervisor:
 
     # ------------------------------------------------------------- tool: approve
 
+    def _handle_local_admin(self, method, args, principal):
+        if not isinstance(args, dict):
+            raise WorkerError("INVALID_ARGUMENT", "arguments must be an object")
+        if method == "local_admin.pending":
+            _no_extras(args, {"job_id", "include_expired"})
+            if "job_id" in args:
+                _str_field(args, "job_id", min_len=40, max_len=40, pattern=_JOB_ID_RE)
+            if not isinstance(args.get("include_expired", False), bool):
+                raise WorkerError("INVALID_ARGUMENT", "include_expired must be boolean")
+            data = self._local_pending(args, principal)
+        else:
+            if not self.config.local_approval_enabled:
+                raise WorkerError("APPROVAL_CHANNEL_UNAVAILABLE",
+                                  "local out-of-band approval channel is disabled")
+            allowed = {"job_id", "attempt_id", "approval_id", "user_decision_ref"}
+            if method == "local_admin.decide":
+                allowed.update(("request_id", "decision", "expected_scope_sha256"))
+                _str_field(args, "request_id", min_len=40, max_len=40, pattern=_REQ_ID_RE)
+                _str_field(args, "decision", enum=("approve", "deny"))
+                _str_field(args, "expected_scope_sha256", pattern=re.compile(r"^[0-9a-f]{64}\Z"))
+            _no_extras(args, allowed)
+            for key, pattern in (("job_id", _JOB_ID_RE), ("attempt_id", _ATT_ID_RE),
+                                 ("approval_id", _APR_ID_RE)):
+                _str_field(args, key, min_len=40, max_len=40, pattern=pattern)
+            _str_field(args, "user_decision_ref", max_len=256)
+            with self._approval_reply_lock:
+                if method == "local_admin.decide":
+                    result = self._approve_serialized(dict(args, channel="local_admin"), principal)
+                    result.pop("tool")
+                    result["method"] = method
+                    result["data"]["decision_origin"] = "local_admin"
+                    return result
+                data = self._renew_approval(args, principal)
+        return {"contract_version": CONTRACT_VERSION, "method": method,
+                "observed_at": utc_now(), "data": data}
+
+    def _local_pending(self, args, principal):
+        conn = self._read()
+        try:
+            rows = conn.execute(
+                "SELECT a.approval_id, a.job_id, a.attempt_id, a.backend_request_id,"
+                " a.generation, a.status, a.action, a.scope_json AS scope_summary,"
+                " a.scope_sha256, a.created_at, a.expires_at, j.state AS job_state,"
+                " t.model, COALESCE(t.workspace_path, j.repository_path) AS workspace, j.goal"
+                " FROM approvals a JOIN jobs j ON j.job_id=a.job_id"
+                " JOIN attempts t ON t.attempt_id=a.attempt_id AND t.job_id=j.job_id"
+                " WHERE j.principal_id=? AND a.principal_id=j.principal_id"
+                " AND ((a.status='pending' AND j.state='waiting_approval') OR (? AND a.status='expired'))"
+                " AND (? IS NULL OR a.job_id=?) ORDER BY a.created_at, a.rowid",
+                (principal, args.get("include_expired", False),
+                 args.get("job_id"), args.get("job_id"))).fetchall()
+        finally:
+            conn.close()
+        now = self._time()
+        approvals = [dict(row, expired=(row["status"] == "expired"
+                                       or _expiry_epoch(row["expires_at"]) < now))
+                     for row in rows]
+        return {"local_approval_enabled": bool(self.config.local_approval_enabled),
+                "approvals": approvals}
+
+    def _renew_approval(self, a, principal):
+        job, row = self._approval_target(a, principal)
+        if row["attempt_id"] != a["attempt_id"] or job["active_attempt_id"] != a["attempt_id"]:
+            raise WorkerError("STALE_ATTEMPT", "approval is bound to a different attempt")
+        if row["status"] == "expired":
+            raise WorkerError("APPROVAL_EXPIRED", "approval already expired")
+        if row["status"] != "pending":
+            raise WorkerError("APPROVAL_INVALID", "approval is no longer pending")
+        if a["job_id"] not in self._runners:
+            raise WorkerError("APPROVAL_EXPIRED", "approval runner exited")
+        if job["state"] != "waiting_approval":
+            raise WorkerError("APPROVAL_INVALID", "job is not awaiting approval")
+        pending = self.backend.pending_permissions(row["session_id"])
+        if not any(p.get("id") == row["backend_request_id"]
+                   and scope_sha256(p) == row["scope_sha256"] for p in pending):
+            raise WorkerError("APPROVAL_INVALID", "backend pending permission missing or scope drifted")
+        new_approval_id = new_id("apr")
+        generation = row["generation"] + 1
+        with self._db_write, self.store.tx() as conn:
+            if a["job_id"] not in self._runners:
+                raise WorkerError("APPROVAL_EXPIRED", "approval runner exited")
+            cur = conn.execute(
+                "UPDATE approvals SET status='expired', user_decision_ref=?"
+                " WHERE approval_id=? AND status='pending' AND EXISTS"
+                " (SELECT 1 FROM jobs WHERE job_id=? AND active_attempt_id=?"
+                " AND state='waiting_approval')",
+                (a["user_decision_ref"], a["approval_id"], a["job_id"], a["attempt_id"]))
+            if cur.rowcount != 1:
+                raise WorkerError("APPROVAL_INVALID", "approval is no longer pending")
+            expires = self._insert_approval(
+                conn, new_approval_id, a["job_id"], a["attempt_id"], principal,
+                row["backend_request_id"], generation, row["session_id"], row["action"],
+                row["scope_json"], row["scope_sha256"])
+        return {"new_approval_id": new_approval_id, "previous_approval_id": a["approval_id"],
+                "generation": generation, "scope_sha256": row["scope_sha256"], "expires_at": expires}
+
     def _tool_approve(self, a, principal):
+        with self._approval_reply_lock:
+            return self._approve_serialized(a, principal)
+
+    def _approval_target(self, a, principal):
         conn = self._read()
         try:
             job = conn.execute("SELECT * FROM jobs WHERE job_id = ?",
@@ -3371,64 +4351,212 @@ class Supervisor:
             row = conn.execute("SELECT * FROM approvals WHERE approval_id"
                                " = ?", (a["approval_id"],)).fetchone()
             if (job is None or row is None or row["job_id"] != a["job_id"]
-                    or job["principal_id"] != principal):
+                    or job["principal_id"] != principal or row["principal_id"] != principal):
                 raise WorkerError("NOT_FOUND", "approval not found")
+            if row["status"] == "pending" or (row["status"] == "expired"
+                                              and job["state"] == "needs_attention"):
+                self._require_session_profile(job["profile"])
+                check_owner = getattr(self.backend, "require_owned_session", None)
+                if check_owner:
+                    check_owner(row["session_id"])
+            return job, row
         finally:
             conn.close()
+
+    def _approve_serialized(self, a, principal):
+        existing = self._request_row(principal, a["request_id"])
+        if existing is not None and (existing["tool"] != "worker_approve"
+                                     or existing["payload_sha256"] != payload_sha256(canonical_json(a))):
+            raise WorkerError("IDEMPOTENCY_CONFLICT",
+                              "request_id already accepted with a different payload")
+        if a.get("channel") != "local_admin" and not self._mcp_approval_verified:
+            raise WorkerError("APPROVAL_CHANNEL_UNAVAILABLE", "approval channel is unverified")
+        job, row = self._approval_target(a, principal)
+        expected = "approved" if a["decision"] == "approve" else "denied"
+        if existing is not None:
+            if existing["phase"] == "completed" and row["status"] == expected:
+                # The original request already decided this approval
+                # exactly as asked: answer from the recorded decision,
+                # never re-execute the backend reply.
+                view = self._read_job_view(a["job_id"], principal)
+                return self._envelope(
+                    "worker_approve", request_id=a["request_id"],
+                    replayed=True,
+                    data={"job": view, "approval_id": a["approval_id"],
+                          "decision_recorded": True})
+            # A durable intent without completed acknowledgement may
+            # already have reached the backend. Never resend after a crash.
+            raise WorkerError("DISPATCH_AMBIGUOUS",
+                              "approval reply outcome requires reconciliation")
+        # Exact request/attempt binding BEFORE journaling: the approval
+        # row, the caller's attempt, and the job's active attempt must
+        # all agree (the journal row carries an attempt FK, so a wrong
+        # attempt is refused up front, never misreported as a journal
+        # conflict). A grant for another attempt, an already-decided
+        # approval, or a job no longer awaiting approval is never
+        # borrowed for this call.
+        if row["attempt_id"] != a["attempt_id"] or \
+                a["attempt_id"] != job["active_attempt_id"]:
+            self._request_fail(principal, a["request_id"])
+            raise WorkerError("STALE_ATTEMPT",
+                              "approval is bound to a different attempt;"
+                              " request and attempt IDs must match the"
+                              " pending approval exactly")
+        if row["status"] == "expired":
+            self._request_fail(principal, a["request_id"])
+            raise WorkerError("APPROVAL_EXPIRED",
+                              "approval past its TTL; request a fresh"
+                              " confirmation")
+        if row["status"] != "pending":
+            self._request_fail(principal, a["request_id"])
+            raise WorkerError("APPROVAL_INVALID",
+                              "approval is already decided; a decided"
+                              " approval is never reused")
+        if job["state"] != "waiting_approval":
+            self._request_fail(principal, a["request_id"])
+            raise WorkerError("APPROVAL_INVALID",
+                              "job is not awaiting approval")
+        local = a.get("channel") == "local_admin"
+        if local and a["expected_scope_sha256"] != row["scope_sha256"]:
+            raise WorkerError("APPROVAL_INVALID", "scope_sha256 does not match pending approval")
         backend_request_id = row["backend_request_id"]
         grant = ApprovalGrant(
             approval_id=a["approval_id"], attempt_id=a["attempt_id"],
             backend_request_id=backend_request_id, principal=principal,
             scope_sha256=row["scope_sha256"], generation=row["generation"],
-            expires_at=datetime.strptime(
-                row["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
-                tzinfo=timezone.utc).timestamp(),
-            channel_verified=self.config.approval_channel_verified,
+            expires_at=_expiry_epoch(row["expires_at"]),
+            channel_verified=local or self._mcp_approval_verified,
             decision="once" if a["decision"] == "approve" else "reject",
-            challenge=a["challenge"])
-        with self._db_write:
-            req_row, replayed = self._request_intake_simple(
+            challenge=a.get("challenge"))
+        if local:
+            grant = replace(grant, challenge=compute_challenge(self._approval_key, grant))
+            if not hmac.compare_digest(grant.challenge_sha256, row["challenge_sha256"]):
+                raise WorkerError("APPROVAL_INVALID", "approval binding mismatch")
+
+        def claim_reply():
+            def claim(conn):
+                if self._time() > grant.expires_at:
+                    raise WorkerError("APPROVAL_EXPIRED", "approval expired during validation")
+                cur = conn.execute(
+                    "UPDATE approvals SET status='sent' WHERE approval_id=?"
+                    " AND status='pending' AND EXISTS (SELECT 1 FROM jobs"
+                    " WHERE job_id=? AND state='waiting_approval'"
+                    " AND active_attempt_id=?)",
+                    (a["approval_id"], a["job_id"], a["attempt_id"]))
+                if cur.rowcount != 1:
+                    raise WorkerError("APPROVAL_INVALID",
+                                      "approval is no longer pending")
+            # This callback runs AFTER scope/challenge validation, BEFORE
+            # the external reply. Intent + claim commit together; a crash
+            # in/after the send leaves status=sent, which is never retried.
+            self._request_intake_simple(
                 principal, a["request_id"], "worker_approve", a,
-                job_id=a["job_id"], attempt_id=a["attempt_id"])
-        if replayed:
-            view = self._read_job_view(a["job_id"], principal)
-            return self._envelope("worker_approve",
-                                  request_id=a["request_id"], replayed=True,
-                                  data={"job": view,
-                                        "approval_id": a["approval_id"],
-                                        "decision_recorded": True})
+                job_id=a["job_id"], attempt_id=a["attempt_id"],
+                pre_accept_check=claim)
+
         try:
-            validate_and_reply(
-                self._approval_adapter(), row["session_id"], grant,
+            response = validate_and_reply(
+                self._approval_adapter(before_reply=claim_reply), row["session_id"], grant,
                 key=self._approval_key,
                 current_attempt_id=job["active_attempt_id"],
                 journal=self._approval_journal,
                 now=self._time())
         except ApprovalError as e:
+            self._request_fail(principal, a["request_id"])
             raise WorkerError(e.code if e.code in ERROR_CODES
                               else "APPROVAL_INVALID",
                               str(e), details=e.detail)
-        with self._db_write:
-            self.store.conn.execute(
+        if not response.ok:
+            with self._db_write, self.store.tx() as conn:
+                conn.execute("UPDATE approvals SET status='ambiguous'"
+                             " WHERE approval_id=? AND status='sent'",
+                             (a["approval_id"],))
+                conn.execute("UPDATE requests SET phase='ambiguous', updated_at=?"
+                             " WHERE principal_id=? AND request_id=?",
+                             (utc_now(), principal, a["request_id"]))
+                current = conn.execute("SELECT state, version FROM jobs WHERE job_id=?",
+                                       (a["job_id"],)).fetchone()
+                if current["state"] == "waiting_approval":
+                    # Park the owning dispatch journal in the same commit.
+                    # Otherwise restart tries a second needs_attention
+                    # transition for its still-acknowledged start request.
+                    conn.execute("UPDATE requests SET phase='ambiguous', updated_at=?"
+                                 " WHERE job_id=? AND attempt_id=?"
+                                 " AND phase IN ('sending','acknowledged')",
+                                 (utc_now(), a["job_id"], a["attempt_id"]))
+                    self.store._transition_job_conn(
+                        conn, a["job_id"], current["version"], "needs_attention",
+                        "attention", attempt_id=a["attempt_id"],
+                        attention_reason="DISPATCH_AMBIGUOUS: approval reply unconfirmed")
+                    _expire_pending_approvals(conn, a["job_id"], a["attempt_id"])
+            raise WorkerError("DISPATCH_AMBIGUOUS",
+                              "approval reply unconfirmed; do not resend")
+        with self._db_write, self.store.tx():
+            cur = self.store.conn.execute(
                 "UPDATE approvals SET status = ?, user_decision_ref = ?,"
-                " decision_origin = 'mcp', decided_at = ? WHERE approval_id"
-                " = ?",
-                ("approved" if a["decision"] == "approve" else "denied",
-                 a["user_decision_ref"], utc_now(), a["approval_id"]))
-        if job["state"] == "waiting_approval":
+                " decision_origin = ?, decided_at = ? WHERE approval_id"
+                " = ? AND status = 'sent'",
+                (expected,
+                 a["user_decision_ref"], "local_admin" if local else "mcp",
+                 utc_now(), a["approval_id"]))
+            if cur.rowcount != 1:
+                raise WorkerError("APPROVAL_INVALID",
+                                  "approval was already decided")
+            self.store.conn.execute(
+                "UPDATE requests SET phase='completed', updated_at=?"
+                " WHERE principal_id=? AND request_id=? AND phase='accepted'",
+                (utc_now(), principal, a["request_id"]))
+        if a["decision"] == "deny":
+            # Deny is a safe stop, never a resume: the backend already got
+            # the 'reject' reply, and the run is halted through the
+            # normal exact-attempt cancel path. Rows, workspace, and any
+            # committed results stay untouched.
+            self._deny_safe_stop(a["job_id"], a["attempt_id"])
+        elif job["state"] == "waiting_approval":
             try:
                 self._cas(a["job_id"], job["version"], "running",
                           "approval_decided", attempt_id=a["attempt_id"])
             except (CasConflictError, InvariantFailureError):
                 pass
-        self._request_complete(principal, a["request_id"])
         view = self._read_job_view(a["job_id"], principal)
         return self._envelope("worker_approve", request_id=a["request_id"],
                               data={"job": view,
                                     "approval_id": a["approval_id"],
                                     "decision_recorded": True})
 
-    def _approval_adapter(self):
+    def _request_fail(self, principal, request_id) -> None:
+        """Mark an accepted worker_approve request failed so a validation
+        refusal is never replayed as a recorded decision."""
+        with self._db():
+            try:
+                self.store.conn.execute(
+                    "UPDATE requests SET phase = 'failed', updated_at = ?"
+                    " WHERE principal_id = ? AND request_id = ?"
+                    " AND phase = 'accepted'",
+                    (utc_now(), principal, request_id))
+            except Exception:
+                pass
+
+    def _deny_safe_stop(self, job_id, attempt_id) -> None:
+        """Halt a denied run through the exact-attempt cancel path:
+        waiting_approval -> cancel_requested, then the runner confirms
+        the session stop (cancelled) or parks with the lease retained
+        (needs_attention). Never resumes, never re-dispatches."""
+        job = self._job_row(job_id)
+        try:
+            self._cas(job_id, job["version"], "cancel_requested",
+                      "permission_denied", attempt_id=attempt_id)
+        except (CasConflictError, InvariantFailureError):
+            return  # runner already moved on; no second transition
+        ev = self._cancel_events.get(job_id)
+        if ev is not None:
+            ev.set()  # runner confirms the exact session stop
+        else:
+            # No live runner owns this job; stop it here like a cancel
+            # without a runner (reconcile proof + exact session stop).
+            self._cancel_without_runner(self._job_row(job_id), None)
+
+    def _approval_adapter(self, before_reply=None):
         """Adapts SupervisorBackend to the P2 validate_and_reply surface."""
         backend = self.backend
 
@@ -3437,13 +4565,197 @@ class Supervisor:
                 return backend.pending_permissions(session_id)
 
             def reply_permission(self, session_id, request_id, decision):
-                ok = backend.reply_permission(session_id, request_id,
-                                              decision)
+                if before_reply is not None:
+                    before_reply()
+                try:
+                    ok = backend.reply_permission(session_id, request_id,
+                                                  decision)
+                except Exception:
+                    # The durable send intent exists. An exception cannot
+                    # establish whether the remote side applied the reply.
+                    ok = False
                 return ApiResponse(
                     "POST", f"/session/{session_id}/permission/"
                     f"{request_id}/{decision}", 0 if ok else 1,
                     {"ok": ok}, "")
         return _Adapter()
+
+    # --------------------------------------------- F2 policy wiring (M3 N1/N2)
+
+    def _model_policy(self) -> ModelSelectionPolicy:
+        """Thread-local model authority over self.catalog (duck-typed
+        .get). One sqlite connection per thread, same file — approvals
+        survive supervisor restart under the same root."""
+        p = getattr(self._policy_local, "model_policy", None)
+        if p is None:
+            p = ModelSelectionPolicy(
+                self.catalog,
+                db_path=os.path.join(self._policy_dir,
+                                     "model_approvals.sqlite"))
+            self._policy_local.model_policy = p
+            with self._policy_guard:
+                self._policy_instances.append(p)
+        return p
+
+    def _cap_policy(self) -> CapabilityPolicy:
+        """Thread-local capability authority over the shared registry."""
+        p = getattr(self._policy_local, "cap_policy", None)
+        if p is None:
+            p = CapabilityPolicy(
+                self._cap_registry,
+                db_path=os.path.join(self._policy_dir,
+                                     "capability_audit.sqlite"))
+            self._policy_local.cap_policy = p
+            with self._policy_guard:
+                self._policy_instances.append(p)
+        return p
+
+    def capability_registry(self) -> CapabilityRegistry:
+        """The shared MCP/skill registry the capability policy gates
+        against. Empty by default: unknown ids stay unusable
+        (default-deny); tests and future MCP wiring register ids
+        here. Guarded by _policy_guard for cross-thread use."""
+        return self._cap_registry
+
+    # -- model authority (per-task explicit approval, no auto-switch) ---
+
+    def policy_select(self, task_id, model, *, user_decision_ref,
+                      decided_by):
+        """Record the user's model decision for this task (the ONLY
+        selection means). worker_start maps user_request_ref onto
+        user_decision_ref — the start request IS the user's explicit
+        model choice for the new task; select_model followups carry
+        their own fresh user_decision_ref. Raises WorkerError
+        (MODEL_NOT_ALLOWED / MODEL_UNAVAILABLE / INVALID_ARGUMENT)."""
+        try:
+            return self._model_policy().select(
+                task_id, model, user_decision_ref=user_decision_ref,
+                decided_by=decided_by)
+        except ModelPolicyError as e:
+            raise WorkerError(e.code, e.message,
+                              details=dict(e.details))
+
+    def policy_plan(self, task_id, *, requested_model=None):
+        """Verify a dispatch against the task's approval. Refusals
+        never fall back: no approval / withdrawn / unavailable parks
+        (disposition waiting_model_selection, auto_switch False); a
+        requested model different from the approved one is a HARD
+        refusal (disposition refused). Raises WorkerError."""
+        try:
+            return self._model_policy().plan_dispatch(
+                task_id, requested_model=requested_model)
+        except ModelPolicyError as e:
+            raise WorkerError(e.code, e.message,
+                              details=dict(e.details))
+
+    def policy_verify_effective(self, plan, reported_model):
+        """Verify the effective model the backend actually runs
+        against the approved plan. Mismatch or unreported is a HARD
+        refusal — never continue on an unapproved model. Raises
+        WorkerError."""
+        try:
+            return self._model_policy().verify_effective(plan,
+                                                         reported_model)
+        except ModelPolicyError as e:
+            raise WorkerError(e.code, e.message,
+                              details=dict(e.details))
+
+    # -- capability authority (per-task allowlist, default-deny) --------
+
+    def capability_grant(self, task_id, *, mcps=(), skills=(),
+                         granted_by, user_decision_ref, note=""):
+        """Record the user's scope decision for this task (the ONLY
+        granting means; an empty grant revokes). Raises WorkerError
+        (CAPABILITY_DENIED is surfaced as FORBIDDEN — the contract
+        error enum has no CAPABILITY_DENIED code; reason_code and
+        audit entry preserve the policy detail — or INVALID_ARGUMENT)."""
+        try:
+            with self._policy_guard:
+                return self._cap_policy().grant(
+                    task_id, mcps=mcps, skills=skills,
+                    granted_by=granted_by,
+                    user_decision_ref=user_decision_ref, note=note)
+        except CapabilityPolicyError as e:
+            raise WorkerError("FORBIDDEN"
+                              if e.code == "CAPABILITY_DENIED"
+                              else e.code,
+                              f"CAPABILITY_DENIED: {e.message}"
+                              if e.code == "CAPABILITY_DENIED"
+                              else e.message,
+                              details=dict(e.details))
+
+    def capability_check(self, task_id, kind, resource_id, *, via=None):
+        """The single decision point for a task touching an MCP or
+        skill. Every outcome is audited append-only. Raises
+        WorkerError (FORBIDDEN for denials, INVALID_ARGUMENT for bad
+        shape); never grants, never auto-resolves."""
+        try:
+            with self._policy_guard:
+                return self._cap_policy().check(task_id, kind,
+                                                resource_id, via=via)
+        except CapabilityPolicyError as e:
+            raise WorkerError("FORBIDDEN"
+                              if e.code == "CAPABILITY_DENIED"
+                              else e.code,
+                              f"CAPABILITY_DENIED: {e.message}"
+                              if e.code == "CAPABILITY_DENIED"
+                              else e.message,
+                              details=dict(e.details))
+
+    def _capability_triples(self, request: dict) -> list:
+        """Extract (kind, resource_id, via) capability decisions from
+        a backend permission request. PROPOSAL mapping (no contract
+        change): requests naming registered MCP/skill ids via the
+        "mcp_servers"/"mcps"/"mcp", "skills"/"skill" and
+        "via_skill"/"via" keys are capability decisions; anything
+        else (plain shell approvals, unknown shapes) is NOT a
+        capability touch and keeps the existing approval path, so
+        current behavior is unchanged until the backend adopts this
+        mapping. Malformed entries are ignored here (never a grant)."""
+        triples: list = []
+        via = request.get("via_skill", request.get("via"))
+        via = via if isinstance(via, str) and via else None
+        for key in ("mcp_servers", "mcps", "mcp"):
+            val = request.get(key)
+            if val is None:
+                continue
+            ids = val if isinstance(val, list) else [val]
+            for rid in ids:
+                if isinstance(rid, str) and rid:
+                    triples.append(("mcp", rid, via))
+        for key in ("skills", "skill"):
+            val = request.get(key)
+            if val is None:
+                continue
+            ids = val if isinstance(val, list) else [val]
+            for rid in ids:
+                if isinstance(rid, str) and rid:
+                    triples.append(("skill", rid, None))
+        return triples
+
+    def _deny_capability(self, job_id, attempt_id, request: dict,
+                         err: WorkerError) -> None:
+        """Record a capability refusal: the audit entry is already
+        appended by check() (the authority); here the backend
+        permission itself is denied so the run never executes an
+        ungranted resource. The job is NOT parked in waiting_approval
+        (no user decision is pending, only a refusal needing a fresh
+        grant()) and NO row is written to the §7 approvals ledger: a
+        policy-denied permission never became an approval request,
+        and a 'denied' row there would make _await_approval report
+        'decided' for a LATER, unrelated pending permission on the
+        same attempt."""
+        del job_id, attempt_id  # identity is in the audit entry
+        try:
+            session_id = str(request.get("sessionID", ""))
+            backend_request_id = str(request.get("id",
+                                                 request.get(
+                                                     "requestID", "")))
+            if session_id and backend_request_id:
+                self.backend.reply_permission(session_id,
+                                              backend_request_id, "deny")
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ operate (Q3)
 

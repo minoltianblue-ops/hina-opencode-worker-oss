@@ -1,8 +1,9 @@
 """P2 test support: fixture loading, fake CLI binary, fake API runner.
 
 Nothing here talks to a real OpenCode binary or server — every test is
-offline. Recorded event shapes are represented by redacted, pseudonymized public
-fixtures, with manifest checksums under tests/golden/. Original traces stay private.
+offline. Real-behaviour claims come only from the golden raw fixtures
+provenanced in tests/golden/golden_manifest.json (M0 evidence chain,
+commit e634d6c).
 """
 from __future__ import annotations
 

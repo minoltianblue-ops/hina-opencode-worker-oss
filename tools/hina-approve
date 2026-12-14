@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+PYTHONSAFEPATH=1 PYTHONPATH="$repo/src" exec python3 -m hina_opencode_worker.local_approve "$@"

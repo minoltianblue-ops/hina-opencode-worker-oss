@@ -5,7 +5,7 @@ FIXED localhost port.
   up       start the managed live run (A2 wrapper as the supervisor,
            child = live_entry.py) and tunnel_endpoint.py on
            127.0.0.1:8899, wait for READY+HEALTH, print stack facts
-  status   wrapper READY check + endpoint info + pids (JSON, one line)
+  status   wrapper READY + authenticated session API + endpoint/pids (JSON)
   down     SIGTERM the endpoint first, then the managed-run wrapper
            (operator stop — SIGTERM only, per the A2 runbook)
   fixture  create the synthetic inspect-only fixture repo the agreed
@@ -32,6 +32,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import a3_stack  # noqa: E402
+import transport_probe  # noqa: E402
 
 A2_DIR = a3_stack.ROOT_REPO / "experiments" / "m4" / "a2"
 A1_DIR = a3_stack.ROOT_REPO / "experiments" / "m4" / "a1"
@@ -205,10 +206,12 @@ def cmd_status(ns) -> int:
     wpid = a3_stack.read_pid(paths["wrapper_pid"])
     out["wrapper_pid"] = wpid
     out["wrapper_alive"] = bool(wpid and a3_stack.pid_alive(wpid))
+    out["session_api"] = transport_probe.session_api_probe()
     out["ready"] = bool(r.returncode == 0 and out["endpoint"]
                         and out["endpoint"].get("port")
                         == a3_stack.FIXED_PORT
-                        and out["endpoint"]["pid_alive"])
+                        and out["endpoint"]["pid_alive"]
+                        and out["session_api"]["status"] == "PASS")
     print(json.dumps(out, ensure_ascii=False))
     return 0 if out["ready"] else 1
 

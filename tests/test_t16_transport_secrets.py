@@ -14,8 +14,7 @@ import unittest
 
 from _p4_support import SRC, TOOLS_JSON, P4TestCase, rid
 
-# Deliberately fictional marker for secret-redaction regression; not a usable token.
-SECRET_GITHUB = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+SECRET_GITHUB = "ghp_AbCdEfGhIjKlMnOpQrStUvWx1234"
 SECRET_PASS = "hunter2Passw0rd!xyz"
 
 

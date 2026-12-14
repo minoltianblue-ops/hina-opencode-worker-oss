@@ -7,24 +7,60 @@ permissions:
   contents: read
 jobs:
   unittest:
-    name: Python ${{ matrix.python-version }} on macOS
+    name: Python ${{ matrix.python-version }} on macOS (shard ${{ matrix.shard }})
     runs-on: macos-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.12', '3.13']
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile sources
-        run: python -m compileall -q src tests experiments
-      - name: Offline unit tests
+        run: python -m compileall -q src tests experiments tools
+      - name: Offline unit tests (shard ${{ matrix.shard }} of 4)
         env:
-          PYTHONPATH: src
-        run: python -m unittest discover -s tests -q
+          PYTHONPATH: src:tests
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set +e
+          # Greedy size-balanced sharding over test modules so every
+          # module runs exactly once across the four shards.
+          MODULES=$(python - <<'PY'
+          import os, pathlib
+          files = sorted(pathlib.Path('tests').glob('test_*.py'),
+                         key=lambda p: -p.stat().st_size)
+          shards = [[] for _ in range(4)]
+          loads = [0] * 4
+          for f in files:
+              i = loads.index(min(loads))
+              shards[i].append(f.stem)
+              loads[i] += f.stat().st_size * (20 if f.stem == 'test_launch_prep' else 1)  # launch-prep runtime dwarfs its size
+          print(' '.join(sorted(shards[int(os.environ['SHARD'])])))
+          PY
+          )
+          echo "Modules: $MODULES"
+          python -u -m unittest $MODULES -q > test-output.log 2>&1
+          code=$?
+          cat test-output.log
+          if [ "$code" -ne 0 ]; then
+            grep -E '^(FAIL|ERROR):' test-output.log | while IFS= read -r line; do
+              echo "::error title=Test failure::$line"
+            done
+            {
+              echo '## Test failures'
+              echo '```'
+              grep -A 25 -E '^(FAIL|ERROR):' test-output.log | head -n 300
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$code"
       - name: Contract/schema validation
+        if: matrix.shard == 0
         run: |
           python -m pip install -r requirements-dev.txt
           python docs/contracts/validate_spec.py

@@ -1,10 +1,10 @@
 # OpenCode V2 외부 계약과 어댑터 경계
 
-**두 종류를 분리한다.** 아래 `OBSERVED_HELP`는 2026-10-18 Mac에서 확인된 CLI 옵션을 설명하되 공개 fixture는 비식별화된 자료다. `OPEN_LIVE`는 실증 전 외부 계약이다. 내부 정규화 모델은 우리 설계이며 OpenCode가 그 JSON을 반환한다는 뜻이 아니다.
+**두 종류를 분리한다.** 아래 `OBSERVED_HELP`는 2026-10-18 Mac에서 실제 수집한 CLI 옵션이다. `OPEN_LIVE`는 실증 전 외부 계약이다. 내부 정규화 모델은 우리 설계이며 OpenCode가 그 JSON을 반환한다는 뜻이 아니다.
 
 ## 1. 관측된 실행 옵션
 
-The original live-evidence files are retained privately. The public repository bundles sanitized offline regression fixtures under tests/golden/.
+증거: [manifest](../evidence/m0/baseline-20261018/manifest.json), [run help](../evidence/m0/baseline-20261018/run-help.stdout.txt), [api help](../evidence/m0/baseline-20261018/api-help.stdout.txt).
 
 - 절대 binary: `/Users/example/.opencode/bin/opencode`; 확인 버전 `opencode v2.0.30`.
 - `run --model <provider/model#variant> --format json --title <title> <message>`.
@@ -79,3 +79,37 @@ mapping에는 binary sha256와 CLI version, 관련 config의 비밀값 제외 fi
 - [R8 karais89](https://github.com/karais89/opencode-worker)
 - [R9 3dl-dev](https://github.com/3dl-dev/opencode-worker)
 - [R10 ManuOtel](https://github.com/ManuOtel/opencode-mcp-bridge)
+
+## 2026-10-24 bounded-proposal-v1 추가 계약 (추론 NOT_RUN)
+
+선택형 자동 정책은 기존 CLI 실행 경로와 분리한다. `POST /api/session`에
+명시한 중립 location과 wildcard deny permissions를 전달하고 정확한 세션 GET으로
+ID/model/location/permissions를 재확인한 뒤 기존 세션 전용 prompt API를 1회 호출한다.
+`run --session`은 없는 세션을 생성할 수 있어 사용하지 않는다. 시작/후속/재시도 모두
+새 denied session을 사용하며 busy steer/queue는 거절한다. `once`/`always` 자동 응답은 없다.
+
+완료 판정은 새 세션의 `outcome:succeeded`, `time.idle`, 선택 모델의 단일 assistant
+message와 `time.completed`, text/reasoning-only content를 함께 요구한다. 불일치는
+CONTRACT_MISMATCH이며 실행 경로를 자동 대체하지 않는다. 이 추가 필드와 도구 제거
+의미는 SHA `ddb556472e044be6d757fbc5fefc25b2edd2896ddbc0d388d6178b7b0a639b96`의
+embedded source 검사와 합성 시험 근거다. 코디네이터의 단일 세션 create+GET 무추론
+시험은 정확한 ID/location/deny/freshness 저장·조회를 확인했다. 선택 모델·실제 도구
+차단·완료 판정은 아직 live 미검증이다. 기존 M0 live 검증 범위를 확대하지 않으며,
+남은 계약/추론 시험 전 활성화는 미검증이다. 기존 CLI의 OPEN6도 유지한다.
+
+2026-10-24 단일 live 시험(`ses_e921284b9ffefAlJMKIi4Yr5b8`)에서 관측한 native
+메시지 목록은 선두에 `idle` lifecycle marker를 담으며 순서는 idle/assistant/user다.
+`idle` 메시지는 원시 capture 키 측정 결과 키가 정확히 `id/type/time/outcome`(단, `id`는 빈 문자열이 아닌 문자열)이고 `time` 키는
+`created` 하나뿐이며(수출본의 `content_types`는 sanitizer 메타데이터일 뿐 wire 필드가
+아니다), `time.created`와 세션 `time.idle`이 bool이 아닌 양수 정수로서 서로 같고 `outcome`이
+세션 `outcome`(succeeded)과 일치할 때만 인정한다. 이 측정 envelope의 어떤 추가
+필드(error, unexpected, content 등)나 미지 type도 CONTRACT_MISMATCH로
+거절한다. 미지 type으로서 선두 tool 메시지는 message level에서 거절하고,
+assistant 안의 tool content 거절도 content level에서 계속 유지한다(관측
+response에는 tool content가 없었다). 근거는 raw capture 키
+메타데이터와 sanitized capture 기반 offline replay regression test이며,
+이 기록은 retry 없는 단일 failed 시험 observation일 뿐 live 인증이 아니다.
+
+상세 효과 경계, source offsets, opt-in 및 trial/rollback은
+[설계](../AUTO_POLICY_DESIGN_20261024.md)와
+[운영 계약](../AUTO_POLICY_OPERATIONS.md)을 따른다.

@@ -6,7 +6,7 @@ FIXED loopback endpoint below — never an ephemeral port, never a
 non-loopback bind. These constants are the single source of truth for
 the values recorded in HANDOFF-A3 and CHATGPT-SETUP.md.
 
-Discovery here is deliberately read-only (pgrep/lsof/launchctl): the
+Discovery here is deliberately read-only (lsof): the
 A3 run never starts, restarts or touches the V1 `opencode serve`
 runtime or cokacremote — it only observes where they already are.
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,10 @@ ROOT_REPO = HERE.parents[2]
 # --- fixed localhost endpoint (recorded in HANDOFF-A3/CHATGPT-SETUP.md) ---
 FIXED_HOST = "127.0.0.1"
 FIXED_PORT = 8899                    # manual-fixed; NOT ephemeral
+# Port of the worker's own dedicated OpenCode server (ADR-004), started
+# by the launchd shim (stack-order.sh). The probe resolves the listener
+# owner on this port and never looks at any other OpenCode process.
+OPENCODE_SERVICE_PORT = 48374
 MCP_PATH = "/mcp"                    # connector-side path convention
 # SUT is USER-designated every time (coordinator decision 2026-10-20,
 # dispatch ctx_207ca37eaf95): the original opencode/glm-5.3-flash-free is
@@ -60,24 +65,39 @@ def _run(argv: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
 
 
 def discover_serve_pid() -> int | None:
-    """PID of the already-running `opencode serve` (V1 app runtime).
-    Read-only pgrep; never a signal, never a start."""
-    p = _run(["pgrep", "-f", "opencode serve"])
-    pids = [int(x) for x in p.stdout.decode().split() if x.strip().isdigit()]
-    return pids[0] if pids else None
+    """PID owning the worker's dedicated OpenCode listener (ADR-004).
+
+    Read-only lsof on 127.0.0.1:OPENCODE_SERVICE_PORT; never a signal,
+    never a start. No other OpenCode process is inspected. Any lsof
+    failure, non-zero exit or ambiguous answer returns None."""
+    try:
+        p = _run(["lsof", "-nP", "-iTCP:%d" % OPENCODE_SERVICE_PORT,
+                  "-sTCP:LISTEN", "-Fpn"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    lines = p.stdout.decode("utf-8", "replace").splitlines()
+    pids = {line[1:] for line in lines if line.startswith("p")}
+    names = {line[1:] for line in lines if line.startswith("n")}
+    if len(pids) != 1 or names != {"127.0.0.1:%d" % OPENCODE_SERVICE_PORT}:
+        return None
+    pid = pids.pop()
+    return int(pid) if pid.isdigit() else None
 
 
 def discover_server_url() -> str:
-    """http://127.0.0.1:<port> of the live `opencode serve` listener.
+    """http://127.0.0.1:48374 of the worker's dedicated OpenCode listener.
 
-    The V1 runtime picks its own loopback port; A3 observes it with lsof
-    (read-only) instead of hardcoding a port that changes on the user's
-    next app restart. Loopback-only listener is a hard requirement."""
+    The service port is fixed by the launchd shim (stack-order.sh), so
+    discovery resolves the listener owner on that port with lsof
+    (read-only) instead of taking the first `opencode serve` process.
+    Loopback-only listener is a hard requirement."""
     pid = discover_serve_pid()
     if pid is None:
-        raise RuntimeError("no live `opencode serve` process found — the "
-                           "worker live backend needs the already-running "
-                           "V1 runtime; A3 never starts it")
+        raise RuntimeError("no listener on the worker's dedicated OpenCode "
+                           "port — start the worker chain first (ADR-004); "
+                           "this probe never starts it")
     p = _run(["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"])
     ports = []
     for line in p.stdout.decode().splitlines()[1:]:
@@ -95,33 +115,76 @@ def discover_server_url() -> str:
     return "http://%s:%d" % (FIXED_HOST, ports[0])
 
 
-def ensure_opencode_password_env() -> bool:
-    """SessionApiTransport reads OPENCODE_PASSWORD from the environment
-    at call time (opencode_v2 docstring). Resolution order, values never
-    printed or logged: shell env -> launchctl user session -> the
-    resident service's own config (~/.config/opencode/service.json
-    "password", read-only — same secret the V1 runtime uses)."""
+PASSWORD_FILE_NAME = "keys/opencode-server-password"
+PASSWORD_LIMIT = 4096
+PASSWORD_MIN_LENGTH = 32
+
+
+def _read_server_password(root: str) -> str | None:
+    """Read the worker's own server password; values never leave memory.
+
+    Applies the launcher's checks: owned regular single-link file, mode
+    0600, no symlink, at most 4096 bytes, and at least 32 printable
+    non-whitespace ASCII characters after stripping one trailing newline.
+    Any mismatch returns None instead of guessing or falling back."""
+    path = os.path.join(root, PASSWORD_FILE_NAME)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600):
+            return None
+        chunks = []
+        remaining = PASSWORD_LIMIT + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > PASSWORD_LIMIT:
+        return None
+    try:
+        value = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if value.endswith("\n"):
+        value = value[:-1]
+    if (len(value) < PASSWORD_MIN_LENGTH or not value.isprintable()
+            or any(char.isspace() for char in value)):
+        return None
+    return value
+
+
+def ensure_opencode_password_env(root: str | None = None) -> bool:
+    """Resolve OPENCODE_PASSWORD without any shared-service fallback.
+
+    Order (ADR-004): an existing shell value wins; otherwise the worker's
+    own file ``<root>/keys/opencode-server-password`` is read after the
+    launcher's safety checks. ``root`` defaults to DEFAULT_ROOT so callers
+    keep working; tests pass a temporary root. Values are never printed or
+    logged."""
     if os.environ.get("OPENCODE_PASSWORD"):
         return True
-    p = _run(["launchctl", "getenv", "OPENCODE_PASSWORD"])
-    val = p.stdout.decode().strip()
-    if not val:
-        try:
-            import json as _json
-            with open(os.path.expanduser(
-                    "~/.config/opencode/service.json")) as fh:
-                val = str(_json.load(fh).get("password") or "")
-        except (OSError, ValueError):
-            val = ""
-    if val:
-        os.environ["OPENCODE_PASSWORD"] = val
-        return True
-    return False
+    value = _read_server_password(root or DEFAULT_ROOT)
+    if value is None:
+        return False
+    os.environ["OPENCODE_PASSWORD"] = value
+    return True
 
 
 def check_binaries() -> dict:
     out = {}
-    for name in ("pgrep", "lsof", "launchctl", "git"):
+    for name in ("lsof", "git"):
         out[name] = shutil.which(name)
     return out
 

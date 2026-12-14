@@ -1,24 +1,36 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- DRAFT — NOT INSTALLABLE AS-IS, MUST NOT BE LOADED (M4-A2 scope).
-  * This is the launchd artifact DRAFT only. M4_WORK_PACKAGES: plist
-    "설치"는 별도 승인 후. Do NOT run launchctl bootstrap/bootstrap —
-    registering a permanent service is a separate user decision.
-  * __PLACEHOLDER__ tokens (interpreter, repo, root, home) are filled
-    with absolute paths AT INSTALL APPROVAL, together with the live
-    service entry (LiveBackend wiring + binary pin), which is not part
-    of A2. Until then this file is documentation.
-  * User-level LaunchAgent (gui domain), RunAtLoad + KeepAlive on the
-    MANAGED RUN wrapper (supervise_run.py run): launchd supervises the
-    wrapper; the wrapper supervises the supervisor child (crash
-    restart, journal preserved). Wrapper exit 0 = operator stop ->
-    KeepAlive{SuccessfulExit=false} does NOT restart it. Wrapper exit
-    70 (crash-storm give-up) -> launchd restarts after ThrottleInterval
-    instead of a hot loop.
-  * No Root key (never a daemon), no other user's account, RunOnlyAtLoad
-    unset, logs under the supervisor root (0700) with the wrapper's own
-    size-based retention. Umask 0077 keeps run/db/logs private.
+<!-- DRAFT ONLY: install/load and reboot each require explicit authorization.
+     User Aqua/login LaunchAgent, not a system daemon or pre-login boot service.
+     The shim starts exactly one OpenCode server: the worker's own dedicated
+     instance on its own loopback port (ADR-004). It never inspects, adopts or
+     signals any other OpenCode process (Desktop bundle, the shared installed
+     service, stdio servers started by other agents).
+
+     Startup: dedicated OpenCode server (single loopback listener, exact argv,
+     pinned binary hash) -> supervisor wrapper READY -> MCP HTTP gateway
+     listener + /healthz. Monitor all three direct children. Every
+     failure/interruption cleans only children created by this invocation:
+     gateway, wrapper, dedicated server. A refusal after partial startup uses
+     the same reverse-order cleanup path.
+     A surviving/unverifiable child means nonzero exit, never a clean stop claim;
+     PID evidence is retained and the next invocation refuses live recorded PIDs.
+
+     Shim sends TERM only, up to 15 seconds per child; existing wrapper/server
+     may escalate for their OWN descendants according to their reviewed code.
+     launchd may SIGKILL after ExitTimeOut. This is not a no-KILL guarantee.
+
+     Inner wrapper retry budget resets on each outer launchd start.
+     SuccessfulExit=false and ThrottleInterval=30 pace nonzero-exit retries but
+     do NOT impose a global retry budget. An approved operator must bootout the
+     exact gui/UID agent to stop repeated failures; no such command is run here.
+     A verified operator stop exits zero; RunAtLoad may start again at next login.
+
+     Review materialized plist/shim, the pinned OpenCode binary hash, the
+     private password file and the gateway config paths before installation.
+     Placeholder values are pending operator verification, not inferred from
+     historical PIDs.
 -->
 <plist version="1.0">
 <dict>
@@ -27,15 +39,20 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>__PYTHON3_312__</string>
-    <string>__REPO__/experiments/m4/a2/supervise_run.py</string>
-    <string>run</string>
-    <string>--root</string>
-    <string>__SUPERVISOR_ROOT__</string>
+    <string>/bin/sh</string>
+    <string>__STACK_ORDER_SH__</string>
   </array>
 
   <key>WorkingDirectory</key>
-  <string>__REPO__</string>
+  <string>__SUPERVISOR_ROOT__</string>
+
+  <!-- Explicit for clean launchd environments; shim also exports this for
+       the same reviewed manual path. Approval-channel config remains false. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>M4_A3_LIVE</key>
+    <string>1</string>
+  </dict>
 
   <key>RunAtLoad</key>
   <true/>
@@ -51,12 +68,27 @@
   <key>ThrottleInterval</key>
   <integer>30</integer>
 
+  <!-- Grace for the reverse-order SIGTERM cascade:
+       gateway (15s) + wrapper (15s) + dedicated OpenCode server (15s) = 45s,
+       plus a 15s bounded probe margin.
+       After this launchd may SIGKILL; uncertain dispatch still needs reconciliation. -->
+  <key>ExitTimeOut</key>
+  <integer>60</integer>
+
+  <!-- User Aqua session: Keychain helper runs in the user context.
+       Never a system daemon (no Root key, never another user's account). -->
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>Aqua</string>
+  </array>
+
   <key>StandardOutPath</key>
   <string>__SUPERVISOR_ROOT__/logs/launchd.out.log</string>
 
   <key>StandardErrorPath</key>
   <string>__SUPERVISOR_ROOT__/logs/launchd.err.log</string>
 
+  <!-- 63 decimal = 0o77: runtime root stays private (matches A2 draft). -->
   <key>Umask</key>
   <integer>63</integer>
 

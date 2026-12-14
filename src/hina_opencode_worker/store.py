@@ -30,6 +30,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .state import (
+    CANCELLED,
+    COMPLETED,
+    FAILED,
     NEEDS_ATTENTION,
     InvariantFailureError,
     StateMachine,
@@ -591,7 +594,8 @@ class Store:
 
     def reconcile_after_restart(self, now: str | None = None) -> list[tuple[str, str]]:
         """STORAGE.md §3 ④. Returns [(request_id, plan)]:
-        - prepared (never dispatched) -> 'resume' (caller may dispatch once)
+        - terminal job -> settle the request without changing the job
+        - prepared (never dispatched) -> 'resume' only for an active job
         - sending/acknowledged (response lost) -> phase 'ambiguous',
           job+attempt -> needs_attention; re-dispatch is FORBIDDEN.
         needs_attention is never auto-moved to an active state here.
@@ -600,25 +604,49 @@ class Store:
         plans: list[tuple[str, str]] = []
         with self.tx() as conn:
             rows = conn.execute(
-                "SELECT r.*, j.state AS job_state, j.version AS job_version"
+                "SELECT r.job_id, r.attempt_id, r.principal_id, r.request_id, r.phase"
                 " FROM requests r JOIN jobs j ON j.job_id = r.job_id"
                 f" WHERE r.phase IN {UNRESOLVED_REQUEST_PHASES!r}"
                 " ORDER BY r.created_at, r.request_id",
             ).fetchall()
+            # A prepared row can sort before the dispatch that parks its job.
+            dispatched_jobs = {r["job_id"] for r in rows if r["phase"] != "prepared"}
             for r in rows:
-                if r["phase"] == "prepared":
+                cur = conn.execute(
+                    "SELECT state, version FROM jobs WHERE job_id = ?", (r["job_id"],)
+                ).fetchone()
+                if cur["state"] in (COMPLETED, CANCELLED):
+                    phase = "completed"
+                elif cur["state"] == FAILED:
+                    phase = "failed"
+                elif (r["phase"] == "prepared" and cur["state"] != NEEDS_ATTENTION
+                      and r["job_id"] not in dispatched_jobs):
                     plans.append((r["request_id"], "resume"))
                     continue
+                else:
+                    phase = "ambiguous"
                 self.exec(
                     conn,
-                    "UPDATE requests SET phase = 'ambiguous', updated_at = ?"
+                    "UPDATE requests SET phase = ?, updated_at = ?"
                     " WHERE principal_id = ? AND request_id = ?",
-                    (now, r["principal_id"], r["request_id"]),
+                    (phase, now, r["principal_id"], r["request_id"]),
                 )
+                if phase != "ambiguous" or r["phase"] == "prepared":
+                    continue
+                plans.append((r["request_id"], "needs_attention"))
+                if cur["state"] == NEEDS_ATTENTION:
+                    if r["attempt_id"] is None:
+                        continue
+                    attempt = conn.execute(
+                        "SELECT state FROM attempts WHERE attempt_id = ?", (r["attempt_id"],)
+                    ).fetchone()
+                    if self.sm.is_allowed(attempt["state"], NEEDS_ATTENTION):
+                        self._update_attempt_state_conn(conn, r["attempt_id"], NEEDS_ATTENTION)
+                    continue
                 self._transition_job_conn(
                     conn,
                     r["job_id"],
-                    r["job_version"],
+                    cur["version"],
                     NEEDS_ATTENTION,
                     "crash_window_unproven",
                     attempt_id=r["attempt_id"],
@@ -628,7 +656,6 @@ class Store:
                     ),
                     now=now,
                 )
-                plans.append((r["request_id"], "needs_attention"))
         return plans
 
     # ------------------------------------------------------ workspace lease

@@ -172,6 +172,23 @@ class TestRefusals(unittest.TestCase):
         self.assertTrue(r.ok)
 
 
+class TestFixtureCodeNotEvidence(unittest.TestCase):
+    """F3 complement: a static fixture CODE string pasted as the
+    challenge is not approval evidence — valid charset/length but the
+    wrong HMAC, so it fails exactly like any forged challenge and the
+    backend is never touched."""
+
+    def test_fixture_code_string_rejected(self):
+        ad, runner = adapter_for()
+        with self.assertRaises(ApprovalError) as cm:
+            validate_and_reply(ad, SID, make_grant(challenge="CODE" * 11),
+                               key=KEY, current_attempt_id="att_1",
+                               journal=ApprovalJournal())
+        self.assertEqual(cm.exception.code, "APPROVAL_INVALID")
+        self.assertEqual(runner.calls_for(
+            "POST", f"/api/session/{SID}/permission/{REQ['id']}/reply"), 0)
+
+
 class TestCredentialHygiene(unittest.TestCase):
     def test_password_never_in_argv(self):
         runner = FakeApiRunner({("GET", "/api/session/active"):

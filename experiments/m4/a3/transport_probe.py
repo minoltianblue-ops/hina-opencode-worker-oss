@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-only local A3 transport probe. No model call or worker_start.
 
-Checks the *actual dialer* with persistent stdin, not just the TCP endpoint.
+Checks the *actual dialer* with persistent stdin and authenticated session API.
 A local PASS is deliberately not proof of a ChatGPT/cloud round trip.
 """
 from __future__ import annotations
@@ -16,6 +16,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[2] / 'src'))
+import a3_stack  # noqa: E402
+from hina_opencode_worker.opencode_v2 import SessionApiTransport  # noqa: E402
 
 REQUIRED_TOOLS = {'worker_start', 'worker_status', 'worker_wait', 'worker_result',
                   'worker_catalog', 'worker_approve', 'worker_cancel', 'worker_followup'}
@@ -113,6 +119,36 @@ def health(path: str) -> dict:
         return {'status':None, 'reachable':False}
 
 
+def session_api_probe(binary: str | None = None, server_url: str | None = None,
+                      *, process_runner=None) -> dict:
+    """Authenticated read-only gate; never retain response data or secrets.
+
+    Use the job transport and its call-time environment. The subprocess is
+    bounded here so status cannot hang on an unresponsive session API.
+    """
+    def run_api(argv, env):
+        result = subprocess.run(argv, env=env, capture_output=True, text=True,
+                                shell=False, check=False, timeout=5)
+        return result.returncode, result.stdout, result.stderr
+
+    try:
+        if not a3_stack.ensure_opencode_password_env():
+            return {'status': 'FAIL', 'reason': 'password_unresolved'}
+        transport = SessionApiTransport(
+            binary or os.path.expanduser('~/.opencode/bin/opencode'),
+            server_url or a3_stack.discover_server_url(),
+            process_runner=process_runner or run_api)
+        response = transport.call('GET', '/api/session')
+        if (response.ok and isinstance(response.data, list)
+                and 'error' not in response.body):
+            return {'status': 'PASS', 'reason': 'session_api_authenticated'}
+        return {'status': 'FAIL', 'reason': 'session_api_rejected',
+                'exit_code': response.exit_code}
+    except Exception:
+        # Exception text, CLI stderr and session bodies may contain secrets.
+        return {'status': 'FAIL', 'reason': 'session_api_unavailable'}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--dialer', type=Path, default=Path(__file__).with_name('stdio_dialer.py'))
@@ -124,9 +160,12 @@ def main(argv=None) -> int:
         local = {'status':'FAIL', 'error_type':type(error).__name__, 'worker_start_calls':0}
     report = {'observed_at':time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
               'local_bridge':local, 'tunnel_health':health('healthz'),
-              'tunnel_ready':health('readyz'), 'external_chatgpt':'NOT_TESTED'}
+              'tunnel_ready':health('readyz'), 'session_api':session_api_probe(),
+              'external_chatgpt':'NOT_TESTED'}
     print(json.dumps(report, indent=2))
-    return 0 if local['status']=='PASS' and report['tunnel_ready']['status']==200 else 1
+    return 0 if (local['status']=='PASS'
+                 and report['tunnel_ready']['status']==200
+                 and report['session_api']['status']=='PASS') else 1
 
 
 if __name__ == '__main__':

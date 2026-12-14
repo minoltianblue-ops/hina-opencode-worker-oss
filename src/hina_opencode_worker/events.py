@@ -1,7 +1,7 @@
 """Normalized event model and OBSERVED envelope mapping (P2).
 
 Grounding (OPENCODE_V2.md §2 mapping rows, M0 evidence chain at commit
-e634d6c; public redacted fixtures under tests/golden/raw/ with checksums
+e634d6c; raw fixtures byte-copied under tests/golden/raw/ with provenance
 in tests/golden/golden_manifest.json):
 
 - EVT-ENVELOPE (OBSERVED_PARTIAL): top-level JSONL envelope keys

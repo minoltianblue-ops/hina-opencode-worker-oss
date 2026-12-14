@@ -28,6 +28,9 @@ from pathlib import Path
 from hina_opencode_worker import capabilities
 from hina_opencode_worker.capabilities import (
     CapabilityPolicy, CapabilityPolicyError, CapabilityRegistry)
+from hina_opencode_worker.supervisor import (
+    Supervisor, SupervisorConfig)
+from _p4_support import FakeBackend, ModelCatalog
 
 CLOCK = 1764000000.0
 STAMP = datetime.datetime.fromtimestamp(
@@ -331,6 +334,42 @@ class U3RefusalAudit(PolicyTestCase):
             ["CapabilityPolicy", "CapabilityPolicyError",
              "CapabilityRegistry", "DecisionRecord", "GrantRecord",
              "TaskCapabilities"])
+
+
+class UCRegistryReuseOverSupervisor(PolicyTestCase):
+    """F2 complement: the supervisor's shared registry starts empty
+    (unknown ids stay unusable — default-deny) and the supervisor
+    grant/check wrappers preserve reason codes and the audit trail."""
+
+    def _sup(self):
+        tmp = Path(tempfile.mkdtemp(prefix="hina-uc-sup-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sup = Supervisor(SupervisorConfig(root=str(tmp)),
+                         backend=FakeBackend(), catalog=ModelCatalog())
+        self.addCleanup(sup.close)
+        return sup
+
+    def test_empty_registry_default_deny_through_supervisor(self):
+        sup = self._sup()
+        with self.assertRaises(Exception) as cm:
+            sup.capability_check("t1", "mcp", "srv.alpha")
+        self.assertEqual(cm.exception.code, "FORBIDDEN")
+        self.assertEqual(
+            cm.exception.details["reason_code"], "no_active_grant")
+
+    def test_register_grant_revoke_through_supervisor(self):
+        sup = self._sup()
+        sup.capability_registry().add_mcp("srv.alpha")
+        sup.capability_grant("t1", mcps=["srv.alpha"],
+                             granted_by="user:owner",
+                             user_decision_ref="ui/1")
+        rec = sup.capability_check("t1", "mcp", "srv.alpha")
+        self.assertEqual(rec.event, "allow")
+        sup.capability_grant("t1", granted_by="user:owner",
+                             user_decision_ref="ui/2")
+        with self.assertRaises(Exception) as cm:
+            sup.capability_check("t1", "mcp", "srv.alpha")
+        self.assertEqual(cm.exception.code, "FORBIDDEN")
 
 
 if __name__ == "__main__":
