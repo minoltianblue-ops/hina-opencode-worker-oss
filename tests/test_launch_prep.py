@@ -307,9 +307,13 @@ class LaunchPrep(unittest.TestCase):
         # Generous waits: readiness probes spawn Python subprocesses, and
         # on slow CI runners a healthy fake child needs well over 2s to be
         # observed ready. Refusal scenarios just take longer to refuse.
-        overrides = {'OPENCODE_TIMEOUT': '6', 'READY_TIMEOUT': '6',
-                     'GATEWAY_TIMEOUT': '6', 'TERM_GRACE': '3'}
-        overrides.update(timeouts or {})
+        # Poll ten times faster than the draft (sleep 0.1 below); timeout
+        # counters therefore count tenths of a second in tests.
+        overrides = {'OPENCODE_TIMEOUT': '60', 'READY_TIMEOUT': '60',
+                     'GATEWAY_TIMEOUT': '60', 'TERM_GRACE': '30'}
+        overrides.update({key: str(int(value) * 10)
+                          for key, value in (timeouts or {}).items()})
+        text = text.replace('sleep 1', 'sleep 0.1')
         for key, value in overrides.items():
             text = re.sub(key+r'="[0-9]+"', key+'="'+value+'"', text)
         self.materialized.write_text(text)
@@ -423,6 +427,8 @@ class LaunchPrep(unittest.TestCase):
         path = self.root/'shim.log'
         text = path.read_text() if path.exists() else ''
         for extra in sorted((self.root/'logs').glob('*.log')):
+            if not extra.is_file():
+                continue  # never open a FIFO fixture
             body = extra.read_text(errors='replace')
             if body:
                 text += '\n[%s] %s' % (extra.name, body[-2000:])
