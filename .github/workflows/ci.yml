@@ -24,7 +24,7 @@ jobs:
         run: python -m compileall -q src tests experiments tools
       - name: Offline unit tests (shard ${{ matrix.shard }} of 4)
         env:
-          PYTHONPATH: src
+          PYTHONPATH: src:tests
           SHARD: ${{ matrix.shard }}
         run: |
           set +e
@@ -38,8 +38,8 @@ jobs:
           loads = [0] * 4
           for f in files:
               i = loads.index(min(loads))
-              shards[i].append('tests.' + f.stem)
-              loads[i] += f.stat().st_size
+              shards[i].append(f.stem)
+              loads[i] += f.stat().st_size * (20 if f.stem == 'test_launch_prep' else 1)  # launch-prep runtime dwarfs its size
           print(' '.join(sorted(shards[int(os.environ['SHARD'])])))
           PY
           )
