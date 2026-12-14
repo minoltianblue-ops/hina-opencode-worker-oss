@@ -59,6 +59,7 @@ import os
 import re
 import select
 import signal
+import socketserver
 import ssl
 import stat as statmod
 import subprocess
@@ -958,6 +959,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
 class GatewayServer(ThreadingHTTPServer):
     daemon_threads = True
+
+    def server_bind(self):
+        # Skip HTTPServer's socket.getfqdn() reverse-DNS lookup: this is a
+        # loopback-only server and the lookup can stall startup for tens
+        # of seconds on hosts with slow/unreachable DNS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
     # R1b-01: listening backlog. ``Connection: close`` forces one TCP
     # connection per request, so a burst must queue here and be answered
     # with a clean 503 instead of a TCP reset (stdlib default is 5).

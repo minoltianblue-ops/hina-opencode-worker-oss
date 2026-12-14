@@ -58,7 +58,14 @@ def make_gateway(port):
             self.wfile.write(body)
         def log_message(self, *args):
             pass
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    class Server(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            # Avoid HTTPServer's getfqdn() reverse-DNS stall (see gateway).
+            import socketserver
+            socketserver.TCPServer.server_bind(self)
+            self.server_name = self.server_address[0]
+            self.server_port = self.server_address[1]
+    server = Server(('127.0.0.1', port), Handler)
     server.daemon_threads = True
     return server
 
@@ -414,7 +421,15 @@ class LaunchPrep(unittest.TestCase):
 
     def log(self):
         path = self.root/'shim.log'
-        return path.read_text() if path.exists() else ''
+        text = path.read_text() if path.exists() else ''
+        for extra in sorted((self.root/'logs').glob('*.log')):
+            body = extra.read_text(errors='replace')
+            if body:
+                text += '\n[%s] %s' % (extra.name, body[-2000:])
+        events = self.root/'events.jsonl'
+        if events.exists():
+            text += '\n[events] ' + events.read_text()
+        return text
 
     def wait_log(self, text, timeout=30):
         deadline = time.monotonic()+timeout

@@ -52,6 +52,9 @@ class Stub(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle_error(self, request, client_address):
+        pass  # oversized-reply resets must not print into captured stderr
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.requests.append((self.headers, json.loads(body)))

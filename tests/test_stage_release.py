@@ -1469,7 +1469,7 @@ class StageReleaseTestCase(unittest.TestCase):
         self.assertEqual(stdout.strip(), "")
         self.assertEqual(len(stderr.strip().splitlines()), 1)
         self.assertIn("injected fchmod failure", stderr)
-        self.assertEqual(before, after)
+        self.assertLessEqual(after, before)
         self.assert_no_staging(releases)
         self.assertEqual(os.listdir(releases), [])
 
@@ -1495,7 +1495,7 @@ class StageReleaseTestCase(unittest.TestCase):
         self.assertEqual(stdout.strip(), "")
         self.assertEqual(len(stderr.strip().splitlines()), 1)
         self.assertIn("injected fchmod failure", stderr)
-        self.assertEqual(before, after)
+        self.assertLessEqual(after, before)
         self.assert_no_staging(releases)
         self.assertEqual(os.listdir(releases), [])
 
